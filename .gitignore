@@ -1,0 +1,9 @@
+__pycache__/
+.superpowers/
+ios/Hermes.xcodeproj/
+*.xcuserstate
+DerivedData/
+*.pyc
+.DS_Store
+ios/Config/Local.xcconfig
+ios/Hermes/App/Info.plist

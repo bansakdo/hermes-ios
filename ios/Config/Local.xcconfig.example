@@ -1,0 +1,6 @@
+// 개인 설정을 저장소 밖에 두는 예시. 복사해 Config/Local.xcconfig로 쓴다(git 제외).
+// DEVELOPMENT_TEAM: Apple 개발 팀 ID(없으면 서명 없이 빌드).
+// HERMES_DEFAULT_SERVER_URL: 처음 실행할 때의 서버 주소(없으면 서버 연결 화면에서 입력).
+//   xcconfig에서 `//`는 주석이 되므로 `https:/$()/…`처럼 사이에 빈 `$()`를 넣는다.
+DEVELOPMENT_TEAM = ABCDE12345
+HERMES_DEFAULT_SERVER_URL = https:/$()/your-mac.your-tailnet.ts.net/app

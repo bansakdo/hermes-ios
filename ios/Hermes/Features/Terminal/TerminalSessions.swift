@@ -1,0 +1,243 @@
+// 구현 목적: 맥의 tmux 세션 여러 개(설계 2026-11-30)의 순수 로직. 목록 해석, 이름 정리·검증, 셸 인용, tmux 명령, 줄 문구.
+// 설계: Foundation만 쓴다. 명령은 모두 `zsh -lc '<안쪽>'` 한 줄이고, 사용자·맥에서 온 이름은 작은따옴표로만 감싼다.
+// tmux 3.8에서 확인: `-F`는 `\t`를 풀지 않고(진짜 탭을 보냄), `-t name`은 앞부분 일치라 `=name`(정확히 일치)을 쓴다.
+import Foundation
+
+/// SSH exec 채널 하나의 결과. 채널이 종료 코드 없이 닫히면 `exitStatus`가 nil이다.
+struct SSHExecResult: Equatable, Sendable {
+    var stdout: String
+    var stderr: String
+    var exitStatus: Int?
+
+    var succeeded: Bool { exitStatus == 0 }
+}
+
+/// `tmux list-sessions` 한 줄.
+struct TmuxSession: Equatable, Identifiable, Sendable {
+    /// tmux 세션 ID(`$3`). 이름이 바뀌어도 같다.
+    var id: String
+    var name: String
+    var windows: Int
+    var activity: Date
+    /// 붙어 있는 클라이언트 수(이 앱 포함).
+    var attached: Int
+    /// 만든 시각(초). 서버를 다시 띄우면 ID가 되풀이되므로 ID와 함께 같은 세션인지 확인하는 데 쓴다. 모르면 0.
+    var created: Int = 0
+
+    var ref: TmuxSessionRef? { created > 0 ? TmuxSessionRef(id: id, created: created) : nil }
+}
+
+/// 이름이 바뀌어도 같은 세션을 가리키는 표시: 세션 ID와 만든 시각. 서버가 다시 떠서 ID가 겹쳐도 만든 시각이 다르다.
+struct TmuxSessionRef: Equatable, Sendable {
+    var id: String
+    var created: Int
+
+    /// `$숫자` 형식이고 시각이 있을 때만 명령에 쓴다.
+    var isValid: Bool { id.count > 1 && id.hasPrefix("$") && id.dropFirst().allSatisfy(\.isNumber) && created > 0 }
+}
+
+enum TmuxSessionListError: Error, Equatable {
+    case commandFailed
+}
+
+enum TmuxSessionList {
+    /// ID·이름·창 수·마지막 사용(초)·붙은 클라이언트 수를 진짜 탭으로 나눈다.
+    static let format = ["#{session_id}", "#{session_name}", "#{session_windows}", "#{session_activity}", "#{session_attached}",
+                         "#{session_created}"]
+        .joined(separator: "\t")
+
+    /// 서버가 없으면(`no server running`·소켓 없음) 세션 0개다. 그 밖의 실패는 오류다.
+    static func parse(_ result: SSHExecResult) -> Result<[TmuxSession], TmuxSessionListError> {
+        guard result.succeeded else {
+            return isNoServer(result.stderr) ? .success([]) : .failure(.commandFailed)
+        }
+        let sessions = result.stdout.split(omittingEmptySubsequences: true) { $0 == "\n" || $0 == "\r\n" }
+            .compactMap { parseLine(String($0)) }
+        return .success(sessions)
+    }
+
+    static func isNoServer(_ stderr: String) -> Bool {
+        stderr.contains("no server running")
+            || (stderr.contains("error connecting to") && stderr.contains("No such file or directory"))
+    }
+
+    /// 첫 칸은 `$`로 시작하는 ID, 끝 칸들은 숫자(창·마지막 사용·붙은 수, 있으면 만든 시각), 그 사이는 이름. 맞지 않으면 nil.
+    private static func parseLine(_ raw: String) -> TmuxSession? {
+        let line = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
+        var fields = line.components(separatedBy: "\t")
+        guard fields.count >= 5, fields[0].hasPrefix("$") else { return nil }
+        var created = 0
+        if fields.count >= 6, fields.suffix(4).allSatisfy({ Int($0) != nil }), let c = Int(fields[fields.count - 1]) {
+            created = c
+            fields.removeLast()
+        }
+        guard let windows = Int(fields[fields.count - 3]),
+              let activity = TimeInterval(fields[fields.count - 2]),
+              let attached = Int(fields[fields.count - 1]) else { return nil }
+        let name = fields[1..<(fields.count - 3)].joined(separator: "\t")
+        guard !name.isEmpty else { return nil }
+        return TmuxSession(id: fields[0], name: name, windows: windows,
+                           activity: Date(timeIntervalSince1970: activity), attached: attached, created: created)
+    }
+
+    /// 시트에 보일 줄: 지금 세션을 맨 위에, 나머지는 마지막 사용이 최근인 순서. 지금 세션이 목록에 없으면 그 줄을 만든다
+    /// (서버에 세션이 없어도 빈 목록이 아니라 지금 세션만 보인다. 붙는 순간 만들어지므로).
+    static func rows(_ sessions: [TmuxSession], current: String, now: Date = Date()) -> [TmuxSession] {
+        let others = sessions.filter { $0.name != current }.sorted { $0.activity > $1.activity }
+        let mine = sessions.first { $0.name == current }
+            ?? TmuxSession(id: "", name: current, windows: 1, activity: now, attached: 1)
+        return [mine] + others
+    }
+
+    /// 지금 세션 찾기: 전에 본 ID가 있으면 그것(맥에서 이름을 바꾼 경우), 없으면 이름이 같은 것. 둘 다 없으면 nil.
+    /// ID를 먼저 본다: 지금 세션을 맥에서 바꾸고 같은 이름을 새로 만들었으면, 이름이 아니라 실제로 붙은 쪽이 지금 세션이다.
+    /// `created`를 알면 ID와 만든 시각이 둘 다 맞아야 같은 세션이다(서버를 다시 띄워 ID가 되풀이된 경우를 거름).
+    static func resolveCurrent(name: String, id: String?, created: Int? = nil,
+                               in sessions: [TmuxSession]) -> TmuxSession? {
+        if let id, !id.isEmpty,
+           let byID = sessions.first(where: { $0.id == id && (created == nil || created == 0 || $0.created == created) }) {
+            return byID
+        }
+        return sessions.first { $0.name == name }
+    }
+}
+
+enum TmuxSessionName {
+    static let maxLength = 32
+    static let fallback = "hermes"
+
+    /// 글자·숫자·`-`·`_`·띄어쓰기만 남긴다(대상 구분자로 읽히는 `.`·`:`과 셸·tmux 형식 문자 `#`·`$`·따옴표 등은 뺌).
+    /// 앞뒤 공백을 지우고 32자로 자른 뒤 다시 끝 공백을 지운다.
+    static func sanitize(_ raw: String) -> String {
+        let kept = raw.filter { c in c.isLetter || c.isNumber || c == "-" || c == "_" || c == " " }
+        let trimmed = kept.trimmingCharacters(in: .whitespaces)
+        return String(trimmed.prefix(maxLength)).trimmingCharacters(in: .whitespaces)
+    }
+
+    enum Validation: Equatable {
+        case valid(String)
+        case empty
+        case duplicate
+
+        /// 알림창 아래에 보일 문구.
+        var message: String? {
+            switch self {
+            case .valid: nil
+            case .empty: "이름 필요"
+            case .duplicate: "이미 있는 이름"
+            }
+        }
+    }
+
+    /// `renaming`: 이름을 바꾸는 세션의 지금 이름(자기 이름은 겹침으로 보지 않음).
+    static func validate(_ raw: String, existing: [String], renaming: String? = nil) -> Validation {
+        let name = sanitize(raw)
+        guard !name.isEmpty else { return .empty }
+        if name != renaming, existing.contains(name) { return .duplicate }
+        return .valid(name)
+    }
+
+    /// 다시 접속(`new-session -A -s`)으로 붙을 수 있는 이름인가. 맥에서 만든 이름의 `:`·`.`은 tmux 3.8이 받지만
+    /// `-A`가 대상으로 해석해 실패하므로(`can't find window`), 이런 이름은 제자리 이동만 하고 마지막 세션으로 저장하지 않는다.
+    static func canReattach(_ name: String) -> Bool { !name.contains(":") && !name.contains(".") }
+
+    /// `session-2`부터 겹치지 않는 첫 이름.
+    static func defaultNewName(existing: [String]) -> String {
+        var n = 2
+        while existing.contains("session-\(n)") { n += 1 }
+        return "session-\(n)"
+    }
+}
+
+enum ShellQuote {
+    /// POSIX 작은따옴표 인용. 안의 `'`는 `'\''`로 바꾼다. 어떤 문자열도 한 낱말이 되고 펼쳐지지 않는다.
+    static func single(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+    }
+}
+
+enum TmuxCommand {
+    /// 이 앱의 tmux 클라이언트 tty를 `<nonce> <tty>`로 적어 두는 전역 사용자 옵션.
+    static let clientOption = "@hermes-app-client"
+
+    /// 로그인 셸로 돌린다(`/opt/homebrew/bin`이 PATH에 들어감).
+    static func login(_ inner: String) -> String { "zsh -lc " + ShellQuote.single(inner) }
+
+    /// nonce는 영문·숫자만 쓴다(명령에 따옴표 없이 들어감).
+    static func safeNonce(_ nonce: String) -> String { nonce.filter { $0.isASCII && ($0.isLetter || $0.isNumber) } }
+
+    /// `-s`·새 이름처럼 tmux가 형식으로 펼치는 자리에 넣는 이름: `#`을 `##`로 바꾼다
+    /// (맥에서 만든 `w#{session_windows}` 같은 이름이 `w`로 바뀌어 다른 세션이 생기지 않게, 3.8에서 확인).
+    static func formatEscaped(_ name: String) -> String { name.replacingOccurrences(of: "#", with: "##") }
+
+    /// `-t` 대상: 세션 ID(`$3`)를 알면 ID, 모르면 `=이름`(정확히 일치). 맥에서 만든 이름의 `:`·`.`은 `=이름`에서도
+    /// 창·패널 구분자로 읽히므로 ID가 더 튼튼하다(3.8에서 확인). `-t`는 형식으로 펼치지 않는다.
+    static func target(_ name: String, id: String? = nil) -> String {
+        if let id, id.hasPrefix("$"), id.dropFirst().allSatisfy(\.isNumber), id.count > 1 { return id }
+        return "=" + name
+    }
+
+    /// 터미널 연결: 세션에 붙고(없으면 만듦) 붙은 클라이언트 tty를 nonce와 함께 적는다(이어지는 명령은 그 클라이언트 문맥에서 돈다).
+    /// `ref`가 있으면 그 세션(ID와 만든 시각이 맞을 때)에 먼저 붙는다. 맥에서 이름을 바꿨어도 같은 세션으로 이어지고,
+    /// 없거나 서버가 다시 떠서 다른 세션이면 이름으로 붙는다(옛 이름의 빈 세션을 만들지 않게).
+    static func attach(session: String, ref: TmuxSessionRef? = nil, nonce: String) -> String {
+        let tag = " \\; set -gF \(clientOption) " + ShellQuote.single("\(safeNonce(nonce)) #{client_tty}")
+        let byName = "tmux new-session -A -s \(ShellQuote.single(formatEscaped(session)))" + tag
+        guard let ref, ref.isValid else { return login(byName) }
+        let id = ShellQuote.single(ref.id)
+        let check = #"[ "$(tmux display -p -t \#(id) '#{session_created}' 2>/dev/null)" = \#(ref.created) ]"#
+        return login("if \(check); then tmux attach-session -t \(id)\(tag); else \(byName); fi")
+    }
+
+    static var list: String { login("tmux list-sessions -F " + ShellQuote.single(TmuxSessionList.format)) }
+
+    static func create(_ name: String) -> String {
+        login("tmux new-session -d -s \(ShellQuote.single(formatEscaped(name)))")
+    }
+
+    static func rename(_ old: String, id: String? = nil, to new: String) -> String {
+        login("tmux rename-session -t \(ShellQuote.single(target(old, id: id))) -- \(ShellQuote.single(formatEscaped(new)))")
+    }
+
+    static func kill(_ name: String, id: String? = nil) -> String {
+        login("tmux kill-session -t \(ShellQuote.single(target(name, id: id)))")
+    }
+
+    /// 없을 때만 만든다(지금 세션을 끝낼 때 옮겨 갈 `hermes`).
+    static func ensure(_ name: String) -> String {
+        let q = ShellQuote.single(formatEscaped(name))
+        return login("tmux has-session -t \(ShellQuote.single(target(name))) 2>/dev/null || tmux new-session -d -s \(q)")
+    }
+
+    /// 이 연결의 클라이언트만 옮긴다. 적어 둔 nonce가 이번 연결 것이 아니면(다른 기기·지난 연결) 실패(1)로 끝난다.
+    static func switchClient(to name: String, id: String? = nil, nonce: String) -> String {
+        let check = #"v=$(tmux show -gqv \#(clientOption)); [ "${v%% *}" = \#(safeNonce(nonce)) ]"#
+        return login(check + #" && tmux switch-client -c "${v#* }" -t "# + ShellQuote.single(target(name, id: id)))
+    }
+}
+
+enum TmuxSessionChoice {
+    /// 지금 세션을 끝낸 뒤 옮겨 갈 세션: 남은 것 중 마지막 사용이 가장 최근인 것. 없으면 nil(`hermes`를 새로 만듦).
+    static func next(afterKilling name: String, in sessions: [TmuxSession]) -> String? {
+        sessions.filter { $0.name != name }.max { $0.activity < $1.activity }?.name
+    }
+}
+
+enum TmuxSessionText {
+    /// `창 N개 · <지금 연결 | 마지막 사용>`, 다른 클라이언트가 붙어 있으면 ` · 맥에서 사용 중`.
+    static func detail(_ session: TmuxSession, isCurrent: Bool, now: Date = Date(), calendar: Calendar = .current) -> String {
+        var parts = ["창 \(session.windows)개", isCurrent ? "지금 연결" : lastUsed(session.activity, now: now, calendar: calendar)]
+        if session.attached > (isCurrent ? 1 : 0) { parts.append("맥에서 사용 중") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func lastUsed(_ date: Date, now: Date, calendar: Calendar) -> String {
+        let seconds = now.timeIntervalSince(date)
+        if seconds < 60 { return "방금" }
+        if seconds < 3600 { return "\(Int(seconds / 60))분 전" }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
+        if days <= 0 { return "\(Int(seconds / 3600))시간 전" }
+        if days == 1 { return "어제" }
+        return "\(days)일 전"
+    }
+}

@@ -1,0 +1,2 @@
+// Debug/Release 공통. 팀 ID·기본 서버 주소는 git 밖 Local.xcconfig에서 읽는다(없으면 서명 없이 빌드).
+#include? "Local.xcconfig"

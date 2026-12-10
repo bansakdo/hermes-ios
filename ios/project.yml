@@ -1,0 +1,107 @@
+# 스크립트의 구현 목적: XcodeGen으로 Hermes iOS 앱과 단위·UI 테스트 프로젝트(Hermes.xcodeproj)를 생성한다.
+# 디자인 패턴: 선언형 프로젝트 정의. .xcodeproj·Info.plist는 생성물이라 저장소에 넣지 않는다.
+# Hermes.entitlements(푸시)는 생성물이 아니라 저장소에 둔다.
+# usage: cd ios && xcodegen
+name: Hermes
+options:
+  bundleIdPrefix: com.bansakdo.hermes
+  deploymentTarget:
+    iOS: "26.0"
+  developmentLanguage: ko
+configs:
+  Debug: debug
+  Release: release
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.10"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    GENERATE_INFOPLIST_FILE: NO
+packages:
+  SwiftNIOSSH:
+    url: https://github.com/apple/swift-nio-ssh
+    exactVersion: 0.15.1
+  SwiftNIO:
+    url: https://github.com/apple/swift-nio
+    exactVersion: 2.105.0
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.99.3
+targets:
+  Hermes:
+    type: application
+    platform: iOS
+    sources:
+      - path: Hermes
+    dependencies:
+      - package: SwiftNIOSSH
+        product: NIOSSH
+      - package: SwiftNIO
+        product: NIOCore
+      - package: SwiftNIO
+        product: NIOPosix
+      - package: SwiftTerm
+        product: SwiftTerm
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    scheme:
+      testTargets: [HermesTests, HermesUITests]
+      gatherCoverageData: false
+    info:
+      path: Hermes/App/Info.plist
+      properties:
+        CFBundleDisplayName: Hermes
+        # 처음 실행할 때의 서버 주소(AppSettings.defaultServerURL). 값은 git 밖 Config/Local.xcconfig에 둔다. 없으면 빈 글 → 기본 주소 없음.
+        HermesDefaultServerURL: $(HERMES_DEFAULT_SERVER_URL)
+        # TestFlight 업로드마다 묻는 수출 규정 질문을 건너뛴다. 앱은 HTTPS·SSH의 표준 암호화만 쓴다(공개 출시 전 다시 확인).
+        ITSAppUsesNonExemptEncryption: false
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        # 아이패드는 네 방향(넓은 화면 두 칸 채팅). UIRequiresFullScreen은 두지 않는다(화면 분할·Slide Over 허용).
+        # 아이폰은 Info.plist에 세로만 둔다(가로로 들고 실행해도 실행 화면이 세로). Duo 안쪽 화면의 가로는 앱 대리자가 실행 중 창 크기로
+        # 허용한다(OrientationPolicy: 대리자가 답하면 Info.plist 목록 대신 그 값을 쓴다).
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: 사진을 찍어 Hermes에게 보내려면 카메라가 필요해요.
+        NSMicrophoneUsageDescription: 음성으로 Hermes에게 말할 때 마이크를 써요.
+        NSSpeechRecognitionUsageDescription: 말한 내용을 글로 바꿔 보낼 때 음성 인식을 써요.
+        UIAppFonts: [SymbolsNerdFontMono-Regular.ttf]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bansakdo.hermes
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # 푸시 알림. aps-environment는 모든 구성에서 development: 재서명 설치(resign-install.sh)는 Release도 개발용 프로필로
+        # 서명하고, App Store·TestFlight 내보내기는 배포 프로필로 다시 서명하며 production이 된다.
+        # 앱이 서버에 보내는 environment는 실행 중에 설치된 프로필(embedded.mobileprovision)에서 읽는다(PushEnvironment).
+        CODE_SIGN_ENTITLEMENTS: Hermes/App/Hermes.entitlements
+  HermesTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: HermesTests
+    dependencies:
+      - target: Hermes
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.bansakdo.hermes.tests
+  HermesUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: HermesUITests
+    dependencies:
+      - target: Hermes
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.bansakdo.hermes.uitests
+        TEST_TARGET_NAME: Hermes

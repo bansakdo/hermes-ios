@@ -1,0 +1,9 @@
+name: hermes-app
+label: Hermes App
+kind: platform
+version: 0.1.0
+description: >
+  Platform adapter for the personal Hermes iOS chat app. Serves an
+  authenticated HTTP/WebSocket API on 127.0.0.1 (HERMES_APP_PORT, default 8643).
+requires_env:
+  - HERMES_APP_TOKEN
