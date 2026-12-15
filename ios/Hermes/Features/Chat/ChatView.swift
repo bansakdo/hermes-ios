@@ -24,6 +24,8 @@ struct ChatView: View {
     @State private var answeringAsk: String?
     /// 새 대화에서 고른 프로필(nil = 자동, "default" = 기본). 첫 메시지를 보내면 그 대화에 고정된다.
     @State private var newChatProfile: String?
+    /// 새 대화에서 고른 모델·추론 강도(nil = 고른 프로필의 기본). 프로필을 바꾸면 기본으로 돌아가고, 첫 메시지와 함께 간다.
+    @State private var newChatSettings: ChatSettings?
     /// 이 화면이 지켜본 마지막 턴의 접기 단계(최종 답변이 나오기 시작할 때 묶음을 접고 답을 보인다).
     @State private var liveFold: TurnGrouping.LiveFold?
     @State private var foldTask: Task<Void, Never>?
@@ -381,6 +383,9 @@ struct ChatView: View {
         .onChange(of: store.profiles) { _, profiles in
             // 고른 프로필이 꺼지거나 지워지면(보내기 거절 뒤 목록을 다시 받을 때 등) 칩을 `자동`으로 되돌린다.
             newChatProfile = ProfileChat.keptSelection(newChatProfile, profiles: profiles)
+        }
+        .onChange(of: newChatProfile) { old, new in
+            newChatSettings = NewChatModel.settings(afterProfileChange: old, to: new, current: newChatSettings)
         }
         .onChange(of: dictation.transcript) { _, text in
             // 녹음이 자동으로 끝난 뒤 도착한 마지막 결과도 반영한다. 전송·화면 이탈 후에는 base가 nil이라 무시된다.
@@ -979,6 +984,10 @@ struct ChatView: View {
                     ModelChipButton(chatId: chatId)
                 } else if store.profileChatSupported, !isSecret {
                     ProfileChipButton(selection: $newChatProfile)  // 시크릿은 서버가 시크릿 프로필로 고정한다
+                    if NewChatModel.showsChip(profile: newChatProfile, supported: store.profileChatSupported, secret: isSecret),
+                       let newChatProfile {
+                        NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
+                    }
                 }
             }
             .padding(.bottom, 4)
@@ -1187,7 +1196,10 @@ struct ChatView: View {
         let token = secret ? navigation.secretScreen?.id : nil
         Task {
             let outcome = await store.send(text: text, attachments: sending, in: chatId,
-                                           profile: chatId == nil && !secret ? newChatProfile : nil, secret: secret)
+                                           profile: chatId == nil && !secret ? newChatProfile : nil,
+                                           settings: chatId == nil && !secret
+                                               ? NewChatModel.requestSettings(newChatSettings, profile: newChatProfile) : nil,
+                                           secret: secret)
             noteSecretStarted(outcome, token: token)
             // 늦게 온 거절이 그사이 새로 켠 시크릿 화면을 끄지 않게, 보낸 화면이 아직 그대로일 때만 되돌린다.
             if case .secretUnavailable = outcome, token != navigation.secretScreen?.id { return }

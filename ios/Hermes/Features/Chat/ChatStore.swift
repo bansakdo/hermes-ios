@@ -143,6 +143,8 @@ final class ChatStore {
     @ObservationIgnored let avatars: ProfileAvatarLoader
     /// 새 대화의 낙관적 메시지(client_msg_id)에 고른 프로필. 다시 보내기·질문 답에도 같은 프로필을 보낸다.
     @ObservationIgnored private var draftProfiles: [String: String] = [:]
+    /// 새 대화의 낙관적 메시지(client_msg_id)에 고른 모델·추론 강도. 다시 보내기에도 같은 값을 보낸다.
+    @ObservationIgnored private var draftSettings: [String: ChatSettings] = [:]
     /// 아직 서버에 가지 못한 내 메시지(id == clientMsgId)의 첨부와 업로드 상태. 실패해도 남아 다시 보내기가 실패한 것만 올린다.
     private(set) var drafts: [String: [DraftAttachment]] = [:]
     @ObservationIgnored private var fileTasks: [String: Task<URL?, Never>] = [:]
@@ -609,14 +611,25 @@ final class ChatStore {
 
     /// 이 대화가 쓰는 모델 목록. 프로필 대화는 그 프로필의 목록만(못 받았으면 nil, 기본 목록으로 대신하지 않는다).
     func catalog(for chatId: String) -> ModelCatalog? {
-        guard let name = namedProfile(of: chatId) else { return catalog }
+        catalog(forProfile: namedProfile(of: chatId))
+    }
+
+    /// 프로필(nil·"default" = 기본)의 모델 목록. 새 대화 화면이 고른 프로필로 쓴다.
+    func catalog(forProfile name: String?) -> ModelCatalog? {
+        guard let name, name != "default" else { return catalog }
         return profileCatalogs[name]
     }
 
     /// 이 대화가 쓰는 모델 목록을 받는다(`loadCatalog`와 같은 갱신 규칙, 프로필 대화는 프로필 목록).
     @discardableResult
     func loadCatalog(for chatId: String, refresh: Bool = false) async -> ModelCatalog? {
-        guard let name = namedProfile(of: chatId) else { return await loadCatalog(refresh: refresh) }
+        await loadCatalog(forProfile: namedProfile(of: chatId), refresh: refresh)
+    }
+
+    /// 프로필(nil·"default" = 기본)의 모델 목록을 받는다. 기본은 GET /models, 이름 있는 프로필은 GET /profiles/{name}/models.
+    @discardableResult
+    func loadCatalog(forProfile name: String?, refresh: Bool = false) async -> ModelCatalog? {
+        guard let name, name != "default" else { return await loadCatalog(refresh: refresh) }
         if let cached = profileCatalogs[name], !refresh { return cached }
         do {
             let c = try await api.profileModels(name: name)
@@ -925,10 +938,12 @@ final class ChatStore {
     /// route를 생략하면 새 대화(chatId nil)일 때만 라우팅한다. false면 라우터를 거치지 않고 새 대화로 보낸다.
     /// profile: 새 대화를 이 프로필로 고정한다("default" = 기본). nil이면 서버가 자동 연결을 판단한다.
     /// via: 음성 통화에서 말로 보낸 메시지면 "voice". 다시 보내기·질문 답에도 같은 값을 보낸다(메시지에 남는다).
+    /// settings: 새 대화를 이 모델·추론 강도로 시작한다(시크릿·기존 대화에는 보내지 않는다).
     /// secret: 새 대화를 시크릿으로 시작한다(라우터·프로필 고르기를 거치지 않는다. 서버가 시크릿 프로필로 고정한다).
     @discardableResult
     func send(text: String, attachments: [DraftAttachment] = [], in chatId: String?, route: Bool? = nil,
-              profile: String? = nil, via: String? = nil, secret: Bool = false) async -> SendOutcome {
+              profile: String? = nil, via: String? = nil, settings: ChatSettings? = nil,
+              secret: Bool = false) async -> SendOutcome {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return .failed }
         let clientMsgId = UUID().uuidString
@@ -940,6 +955,7 @@ final class ChatStore {
         let secret = secret && chatId == nil
         if secret { draftSecrets.insert(clientMsgId) }
         if chatId == nil, !secret, let profile { draftProfiles[clientMsgId] = profile }
+        if chatId == nil, !secret, let settings { draftSettings[clientMsgId] = settings }
         messages[local.chatId, default: []].append(local)
         return await deliver(local, to: chatId, route: !secret && (route ?? (chatId == nil)))
     }
@@ -1048,6 +1064,7 @@ final class ChatStore {
             return .failed
         }
         draftProfiles[localId] = profile
+        draftSettings[localId] = nil  // 고른 모델은 다른 프로필의 것일 수 있다
         return await deliver(local, to: nil, route: false)
     }
 
@@ -1126,7 +1143,7 @@ final class ChatStore {
                                           clientMsgId: local.clientMsgId ?? local.id, route: route && !secret,
                                           attachmentIds: attachmentIds,
                                           profile: target == nil && !secret ? draftProfiles[local.id] : nil, via: local.via,
-                                          secret: secret)
+                                          secret: secret, settings: target == nil && !secret ? draftSettings[local.id] : nil)
             noteSuccess()
             guard let chatId = resp.chatId, let message = resp.message else {
                 // ask: 서버는 아무것도 저장하지 않았다. 낙관적 메시지를 그대로 두고 후보를 알린다.
@@ -1144,6 +1161,10 @@ final class ChatStore {
             if secret {
                 secretChatIds.insert(chatId)
                 draftSecrets.remove(local.id)
+            }
+            // 서버는 새로 만든 대화에만 고른 모델을 쓴다: 그 대화의 칩이 설정을 다시 받기 전에도 고른 값을 보인다.
+            if let chosen = draftSettings.removeValue(forKey: local.id), target == nil, resp.routed == "new" {
+                chatSettings[chatId] = chosen
             }
             if chatId != local.chatId { remove(local.id, from: local.chatId) }
             upsert(message)
@@ -1179,7 +1200,13 @@ final class ChatStore {
             if target == nil, draftProfiles[local.id] != nil,
                case .badRequest("profile not available") = error as? APIError {
                 draftProfiles[local.id] = nil
+                draftSettings[local.id] = nil  // 그 프로필의 모델이었다
                 await loadProfiles()
+            }
+            // 고른 모델·강도를 서버가 거절했다(그 사이 목록에서 빠짐 등): 버려 다시 보내기는 프로필 기본으로 간다.
+            if target == nil, draftSettings[local.id] != nil, case .badRequest(let reason) = error as? APIError,
+               Self.settingsRejections.contains(reason) {
+                draftSettings[local.id] = nil
             }
             return .failed
         }
@@ -1188,6 +1215,8 @@ final class ChatStore {
     // MARK: - 시크릿 대화
 
     static let secretProfileMissingMessage = "시크릿 프로필 없음"
+    /// 첫 메시지의 모델·추론 강도를 서버가 거절한 이유(POST /messages 400 error).
+    static let settingsRejections: Set<String> = ["unknown model", "reasoning not offered by this model"]
 
     /// 이 기기가 시작한 시크릿 대화인지.
     func isSecret(_ chatId: String) -> Bool { secretChatIds.contains(chatId) }
@@ -1494,6 +1523,7 @@ final class ChatStore {
     private func remove(_ messageId: String, from key: String) {
         drafts[messageId] = nil
         draftProfiles[messageId] = nil
+        draftSettings[messageId] = nil
         messages[key]?.removeAll { $0.id == messageId }
         if key == Self.draftChatId, messages[key]?.isEmpty == true { messages[key] = nil }
     }

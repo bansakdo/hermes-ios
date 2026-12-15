@@ -543,9 +543,14 @@ final class FakeAPI: HermesAPI {
     /// true면 시크릿 새 대화 요청이 409 secret_profile_missing으로 거절된다.
     var secretProfileMissing = false
 
+    /// send마다 받은 settings(sendCalls와 같은 순서).
+    private(set) var sendSettings: [ChatSettings?] = []
+
     func send(chatId: String?, text: String, clientMsgId: String, route: Bool,
-              attachmentIds: [String], profile: String?, via: String?, secret: Bool) async throws -> PostMessageResponse {
+              attachmentIds: [String], profile: String?, via: String?, secret: Bool,
+              settings: ChatSettings?) async throws -> PostMessageResponse {
         sendCalls.append((chatId, text, clientMsgId, route))
+        sendSettings.append(settings)
         callOrder.append("send:\(text)")
         sendAttachmentIds.append(attachmentIds)
         sendProfiles.append(profile)
