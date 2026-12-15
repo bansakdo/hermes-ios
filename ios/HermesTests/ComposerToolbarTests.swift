@@ -108,6 +108,25 @@ final class ComposerToolbarTests: XCTestCase {
                        .twoRows, "줄여서 두 줄이 되면 아랫줄")
     }
 
+    /// 새 대화의 모델 칩(따로 놓는 칩): 한 줄 → 프로필 칩 옆 → 원들 왼쪽 순으로 본래 너비가 들어가는 자리,
+    /// 둘 다 모자라면 더 넓은 줄의 너비로 줄인다. 왼쪽 묶음(`+`·프로필 칩)은 자르지 않는다.
+    func testNewChatModelChipTakesWidestRow() {
+        // 너비 350, `+`·프로필 칩 150, 원 둘 88: 윗줄 칩 자리 196, 아랫줄 칩 자리 254.
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 100, trailing: 88, width: 350),
+                       .oneRow(chipWidth: 100), "모두 들어가면 한 줄")
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 196, trailing: 88, width: 350),
+                       .chipOnTop(chipWidth: 196), "프로필 칩 옆에 다 들어가면 윗줄")
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 240, trailing: 88, width: 350),
+                       .chipBelow(chipWidth: 240), "윗줄에서 잘릴 이름은 원들 왼쪽(아랫줄)에서 다 보인다")
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 400, trailing: 88, width: 350),
+                       .chipBelow(chipWidth: 254), "둘 다 모자라면 더 넓은 줄에서 줄인다")
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 400, trailing: 220, width: 350),
+                       .chipOnTop(chipWidth: 196), "원이 많아 아랫줄이 좁으면 윗줄")
+        // 넓은 화면(iPad)에서는 긴 이름도 한 줄에 그대로.
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 330, trailing: 88, width: 700),
+                       .oneRow(chipWidth: 330))
+    }
+
     // MARK: - 모델 칩 한 줄
 
     /// 칩은 `모델`과 줄지 않는 ` · 강도`로 나뉜다. VoiceOver는 줄이지 않은 전체를 읽는다.
@@ -123,7 +142,7 @@ final class ComposerToolbarTests: XCTestCase {
         XCTAssertEqual(ModelChip.parts(settings: nil, catalog: testCatalog).text, ModelChip.text(settings: nil, catalog: testCatalog))
     }
 
-    /// 너비가 모자라면 모델 이름만 줄고(끝이 `…`), 강도 쪽은 늘 제 너비다. 모델 이름은 최소 너비 아래로 줄지 않는다.
+    /// 너비가 모자라면 모델 이름만 줄고(가운데가 `…`), 강도 쪽은 늘 제 너비다. 모델 이름은 최소 너비 아래로 줄지 않는다.
     func testModelChipTruncatesOnlyModelName() {
         let min = ModelChip.minimumModelWidth(lineHeight: 18)
         XCTAssertEqual(min, 63)

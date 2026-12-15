@@ -989,16 +989,18 @@ struct ChatView: View {
                 AttachButton(count: attachments.count, preparing: $preparingAttachments,
                              onAdd: { if !attachments.appendCapped($0) { store.report("첨부 최대 \(maxAttachmentCount)개") } },
                              onError: { store.report($0) })
-                // 새 대화(아직 chat_id 없음)에는 모델 대신 프로필 칩(프로필을 지원하는 서버만). 기존 대화는 모델 칩.
+                // 새 대화(아직 chat_id 없음)에는 프로필 칩(프로필을 지원하는 서버만, 모델 칩은 아래 chip). 기존 대화는 모델 칩.
                 if isGroup {
                     EmptyView()  // 그룹은 각 프로필의 모델을 쓴다: 모델 칩·통화 버튼이 없다.
                 } else if let chatId {
                     ModelChipButton(chatId: chatId)
                 } else if store.profileChatSupported, !isSecret {
                     ProfileChipButton(selection: $newChatProfile)  // 시크릿은 서버가 시크릿 프로필로 고정한다
-                    if NewChatModel.showsChip(supported: store.profileChatSupported, secret: isSecret) {
-                        NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
-                    }
+                }
+            } chip: {
+                // 새 대화의 모델 칩은 따로 놓는다: 줄이 모자라면 프로필 칩 옆이나 원들 왼쪽 중 넓은 줄로 간다(프로필 칩은 자르지 않는다).
+                if chatId == nil, !isGroup, NewChatModel.showsChip(supported: store.profileChatSupported, secret: isSecret) {
+                    NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
                 }
             }
             .padding(.bottom, 4)

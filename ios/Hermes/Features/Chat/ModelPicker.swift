@@ -62,14 +62,14 @@ enum ModelChip {
     }
 
     /// 한 줄 칩의 너비 나누기(순수). 강도 쪽(` · 강도`와 화살표)은 늘 제 너비를 받고, 모델 이름은 남는 너비만 받는다
-    /// (모자라면 끝이 `…`로 줄어든다). 모델 이름은 minimumModel 아래로는 줄이지 않는다(그때는 칩이 넘친다고 알린다).
+    /// (모자라면 가운데가 `…`로 줄어든다). 모델 이름은 minimumModel 아래로는 줄이지 않는다(그때는 칩이 넘친다고 알린다).
     static func widths(model: CGFloat, fixed: CGFloat, available: CGFloat?, minimumModel: CGFloat) -> (model: CGFloat, fixed: CGFloat) {
         guard let available, available.isFinite else { return (model, fixed) }
         let floor = min(model, minimumModel)
         return (min(model, max(floor, available - fixed)), fixed)
     }
 
-    /// 모델 이름을 이 너비보다 짧게 줄이지 않는다(글자 높이의 배수라 글씨 크기를 따른다. 대략 `gpt-6…`).
+    /// 모델 이름을 이 너비보다 짧게 줄이지 않는다(글자 높이의 배수라 글씨 크기를 따른다. 대략 `gpt…mini`).
     static func minimumModelWidth(lineHeight: CGFloat) -> CGFloat { lineHeight * 3.5 }
 }
 
@@ -142,7 +142,7 @@ enum NewChatModel {
     }
 }
 
-/// 칩 모양: 늘 한 줄 `모델 · 강도`이고, 길면 모델 이름 끝만 `…`로 줄인다. changed면 accent 테두리(기본에서 바꿈).
+/// 칩 모양: 늘 한 줄 `모델 · 강도`이고, 길면 모델 이름 가운데만 `…`로 줄인다(앞 계열·뒤 변형·날짜가 남는다). changed면 accent 테두리(기본에서 바꿈).
 private struct ModelChipLabel: View {
     let parts: ModelChip.Parts
     var changed = false
@@ -152,7 +152,7 @@ private struct ModelChipLabel: View {
             Text(parts.model)
                 .foregroundStyle(Theme.strong)
                 .lineLimit(1)
-                .truncationMode(.tail)
+                .truncationMode(.middle)
             HStack(spacing: 4) {
                 if !parts.suffix.isEmpty { Text(parts.suffix).foregroundStyle(Theme.muted).lineLimit(1) }
                 Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
@@ -195,7 +195,7 @@ struct NewChatModelChipButton: View {
     }
 }
 
-/// 입력창 아래 줄 `+` 옆의 작은 칩. 늘 한 줄 `모델 · 강도`이고, 길면 모델 이름 끝만 `…`로 줄인다. 누르면 선택 시트가 열린다.
+/// 입력창 아래 줄 `+` 옆의 작은 칩. 늘 한 줄 `모델 · 강도`이고, 길면 모델 이름 가운데만 `…`로 줄인다. 누르면 선택 시트가 열린다.
 struct ModelChipButton: View {
     @Environment(ChatStore.self) private var store
     let chatId: String
