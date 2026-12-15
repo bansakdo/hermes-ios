@@ -66,6 +66,14 @@ final class MarkdownBlocksTests: XCTestCase {
         XCTAssertEqual(rows.map { $0.map(plain) }, [["1", "2", ""], ["1", "2", "3"]])
     }
 
+    func testEmptyCellsKeepTheirColumns() {
+        // 첫 머리 칸이 빈 비교 표: 빈 칸이 빠지면 머리가 한 칸씩 왼쪽으로 밀린다.
+        let md = "| | A | B |\n|---|---|---|\n| **강점** | 가 | 나 |\n| 연결 |  | 다 |"
+        guard case .table(let header, let rows) = MarkdownBlocks.parse(md)[0] else { return XCTFail("table") }
+        XCTAssertEqual(header.map(plain), ["", "A", "B"])
+        XCTAssertEqual(rows.map { $0.map(plain) }, [["강점", "가", "나"], ["연결", "", "다"]])
+    }
+
     func testHeaderOnlyTableIsTableWithNoRows() {
         let blocks = MarkdownBlocks.parse("| a | b |\n|---|---|")
         guard case .table(let header, let rows) = blocks[0] else { return XCTFail("\(blocks)") }
