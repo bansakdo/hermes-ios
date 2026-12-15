@@ -6,12 +6,14 @@ import Observation
 
 @Observable @MainActor
 final class ChatRowMemory {
-    /// 펼친 카드(toolKey·reasoningKey·briefKey·handoffKey).
+    /// 펼친 카드(toolKey·runKey·reasoningKey·briefKey·handoffKey).
     private(set) var expanded: Set<String> = []
     /// 승인·질문 카드에 적던 글(prompt id → 글).
     private(set) var drafts: [String: String] = [:]
 
     static func toolKey(_ messageId: String) -> String { "tool:" + messageId }
+    /// 도구 묶음(ToolRun) 줄을 눌러 펼친 도구 목록(묶음 id = 첫 도구 메시지 id).
+    static func runKey(_ runId: String) -> String { "run:" + runId }
     /// 답 안의 생각 과정은 메시지 id, 묶음 안의 생각 과정은 최종 답변 id(TurnActivity.finalId: 그 생각 과정의 주인).
     static func reasoningKey(_ id: String) -> String { "reasoning:" + id }
     /// 그룹 제안 카드의 넘길 요청 펼침(prompt id).
@@ -24,6 +26,9 @@ final class ChatRowMemory {
     func toggle(_ key: String) {
         if expanded.remove(key) == nil { expanded.insert(key) }
     }
+
+    /// 펼친다(이미 펼쳤으면 그대로). 검색 이동이 묶음 안의 도구를 보일 때.
+    func expand(_ key: String) { expanded.insert(key) }
 
     func draft(_ promptId: String) -> String { drafts[promptId] ?? "" }
 

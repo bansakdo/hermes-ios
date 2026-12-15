@@ -63,13 +63,5 @@ struct TurnActivityGroup<Content: View>: View, Equatable {
         .accessibilityIdentifier("turn.activity")
     }
 
-    /// 모두 muted, 실패만 warn. 사이 ` · `는 더 흐리게.
-    private var summary: Text {
-        TurnActivitySummary.parts(activity).enumerated().reduce(Text("")) { text, element in
-            let (i, part) = element
-            let separator = i == 0 ? Text("") : Text(" · ").foregroundStyle(Theme.muted.opacity(0.7))
-            let piece = Text(part.text).foregroundStyle(part.isWarning ? Theme.warn : Theme.muted)
-            return Text("\(text)\(separator)\(piece)")
-        }
-    }
+    private var summary: Text { TurnActivitySummary.styled(TurnActivitySummary.parts(activity)) }
 }

@@ -35,6 +35,7 @@ final class TurnGroupingTests: XCTestCase {
             switch $0 {
             case let .message(m, hideReasoning): hideReasoning ? "\(m.id)/hide" : m.id
             case let .activity(a): "[" + a.messages.map(\.id).joined(separator: ",") + "]"
+            case let .tools(r): "{" + r.messages.map(\.id).joined(separator: ",") + "}"
             }
         }
     }

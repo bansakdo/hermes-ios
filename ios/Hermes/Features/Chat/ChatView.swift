@@ -192,10 +192,15 @@ struct ChatView: View {
     private var canStop: Bool { GroupPresentation.isActive(groupInfo) || (chatId.map { store.canStop($0) } ?? false) }
 
     /// 턴 묶음 목록. 방금 보낸 내 메시지 때문이 아니라 앞 턴이 아직 진행 중일 때만 마지막 턴을 펼쳐 둔다.
+    /// 잇단 도구 메시지는 한 줄(ToolRun)로 모은다: 답변 중 맨 아래 묶음은 지금 하는 일, 그 밖에는 `도구 N개` 요약.
     private var listItems: [ChatListItem] {
         // 그룹은 작성자가 여럿이라 한 턴으로 접지 않는다: 진행자·멤버의 줄이 모두 보인다.
-        if isGroup { return items.map { .message($0, hideReasoning: false) } }
-        return TurnGrouping.items(messages: items, answering: turnAnswering, live: liveFold)
+        let turns = isGroup ? items.map { ChatListItem.message($0, hideReasoning: false) }
+            : TurnGrouping.items(messages: items, answering: turnAnswering, live: liveFold)
+        let typing = chatId.map { store.showsTyping($0) } ?? false
+        // 그룹은 요청이 진행 중이면(멤버가 도구 사이에서 일하는 동안) 답변 중이다.
+        let groupActive = isGroup && GroupPresentation.isActive(groupInfo)
+        return ToolActivity.items(turns, active: turnAnswering || typing || groupActive, isGroup: isGroup)
     }
 
     /// 창이 최신에 붙지 않았으면(hasNewer) 창의 마지막 턴은 진행 중인 턴이 아니다(진행 중인 답은 창 아래 밖에 있다).
@@ -607,10 +612,15 @@ struct ChatView: View {
             await showNotice("메시지 찾을 수 없음")
             return
         }
-        let group = listItems.lazy.compactMap { item -> TurnActivity? in
+        let list = listItems
+        let group = list.lazy.compactMap { item -> TurnActivity? in
             if case let .activity(a) = item, a.messages.contains(where: { $0.id == target }) { return a }
             return nil
         }.first
+        // 도구 묶음 줄 안이면 그 목록을 펼친다(목록 줄이 강조된다).
+        for case let .tools(run) in list where run.messages.contains(where: { $0.id == target }) {
+            rowMemory.expand(ChatRowMemory.runKey(run.id))
+        }
         if let group, !expandedTurns.contains(group.id) {
             expandedTurns.insert(group.id)
             previousExpanded = expandedTurns  // 창을 바꾸며 바로 펼친다(애니메이션 없음)
@@ -1252,9 +1262,17 @@ struct ChatRowView: View {
             let expanded = model.expanded
             TurnActivityGroup(activity: activity, expanded: expanded, highlightedId: model.highlightedId,
                               onToggle: { actions.toggleTurn(activity.id) }) {
-                ForEach(activity.messages) { row($0, hideReasoning: false) }
+                // 잇단 도구는 목록 하나(줄을 누르면 카드), 중간 답은 그대로.
+                ForEach(ToolActivity.segments(activity.messages), id: \.id) { segment in
+                    switch segment {
+                    case let .tools(run): ToolRunList(run: run, highlightedId: model.highlightedId, boxed: false)
+                    case let .message(m): row(m, hideReasoning: false)
+                    }
+                }
             }
             .equatable()
+        case let .tools(run):
+            authored(run.author) { ToolRunView(run: run, highlightedId: model.highlightedId) }
         case let .loadOlder(loading):
             Button(action: actions.loadOlder) {
                 if loading {
@@ -1285,7 +1303,7 @@ struct ChatRowView: View {
             .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
             .accessibilityIdentifier("chat.loadNewer")
         case .typing:
-            TypingIndicator()
+            ThinkingLine()
                 .accessibilityIdentifier("chat.typing")
         }
     }
@@ -1333,6 +1351,26 @@ struct ChatRowView: View {
         guard context.isGroup, message.role == .assistant || message.role == .tool,
               let profile = message.authorProfile else { return nil }
         return GroupAuthor(profile: profile, name: context.groupNames[profile] ?? profile)
+    }
+
+    /// 그룹에서 멤버가 쓴 도구 묶음: 왼쪽 아바타, 위에 이름(MessageRow와 같은 모양).
+    @ViewBuilder
+    private func authored(_ profile: String?, @ViewBuilder content: () -> some View) -> some View {
+        if context.isGroup, let profile {
+            HStack(alignment: .top, spacing: 8) {
+                ProfileAvatarView(name: profile, size: 28).padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(context.groupNames[profile] ?? profile)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                    content()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
+        } else {
+            content()
+        }
     }
 
     /// 진행자의 `group_ask` 줄이 가리키는 멤버 표시 이름.
@@ -1593,17 +1631,6 @@ private struct MessageRow: View, Equatable {
         .padding(.vertical, 4)
         .padding(.trailing, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct TypingIndicator: View {
-    var body: some View {
-        Image(systemName: "ellipsis")
-            .symbolEffect(.variableColor.iterative)
-            .foregroundStyle(Theme.accent)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel("입력 중")
     }
 }
 

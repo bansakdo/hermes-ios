@@ -1,16 +1,19 @@
 // 구현 목적: 끝난 턴의 도구 호출·생각 과정·중간 답을 최종 답변 위 접힘 줄 하나로 묶는다(D4). 화면과 분리한 순수 함수라 단위 테스트한다.
-import Foundation
+import SwiftUI
 
 /// 대화 목록 한 줄: 메시지 그대로이거나, 끝난 턴의 묶음.
 enum ChatListItem: Equatable, Identifiable {
     /// hideReasoning: 최종 답변의 생각 과정이 묶음으로 옮겨가 답변에서는 그리지 않는다.
     case message(ChatMessage, hideReasoning: Bool)
     case activity(TurnActivity)
+    /// 잇단 도구 메시지 묶음(ToolActivity.items가 만든다): 도는 중 한 줄 또는 `도구 N개` 요약 줄.
+    case tools(ToolRun)
 
     var id: String {
         switch self {
         case let .message(m, _): m.id
         case let .activity(a): "activity:" + a.id
+        case let .tools(r): "tools:" + r.id
         }
     }
 }
@@ -26,6 +29,9 @@ struct TurnActivity: Equatable {
     var toolCount: Int
     var failedCount: Int
     var elapsedMs: Int?
+
+    /// 승인 대기로 넘긴 기억 저장 수.
+    var stagedCount: Int { messages.filter { $0.tool.map(ToolCallPresentation.isStagedMemory) ?? false }.count }
 
     /// 최종 답변이나 묶인 중간 답에 생각 과정 글이 있다.
     var hasReasoning: Bool {
@@ -161,7 +167,8 @@ enum TurnActivitySummary {
         var isWarning = false
     }
 
-    /// `도구 N개`(있을 때, 도구 없이 중간 답만 있으면 `중간 답변 N개`) · `실패 N`(0이면 뺌, warn) · `생각 과정`(있을 때) · 걸린 시간(알 때).
+    /// `도구 N개`(있을 때, 도구 없이 중간 답만 있으면 `중간 답변 N개`) · `실패 N`(0이면 뺌, warn) · `승인 대기 N`(0이면 뺌)
+    /// · `생각 과정`(있을 때) · 걸린 시간(알 때).
     static func parts(_ activity: TurnActivity) -> [Part] {
         var parts: [Part] = []
         let interim = activity.messages.filter { $0.role == .assistant }.count
@@ -171,9 +178,21 @@ enum TurnActivitySummary {
             parts.append(Part(text: "중간 답변 \(interim)개"))
         }
         if activity.failedCount > 0 { parts.append(Part(text: "실패 \(activity.failedCount)", isWarning: true)) }
+        let staged = activity.stagedCount
+        if staged > 0 { parts.append(Part(text: "승인 대기 \(staged)")) }
         if activity.hasReasoning { parts.append(Part(text: "생각 과정")) }
         if let ms = activity.elapsedMs { parts.append(Part(text: duration(ms))) }
         return parts
+    }
+
+    /// 모두 muted, `실패 M`만 warn. 사이 ` · `는 더 흐리게(턴 묶음 줄과 도구 묶음 요약 줄이 같이 쓴다).
+    static func styled(_ parts: [Part]) -> Text {
+        parts.enumerated().reduce(Text("")) { text, element in
+            let (i, part) = element
+            let separator = i == 0 ? Text("") : Text(" · ").foregroundStyle(Theme.muted.opacity(0.7))
+            let piece = Text(part.text).foregroundStyle(part.isWarning ? Theme.warn : Theme.muted)
+            return Text("\(text)\(separator)\(piece)")
+        }
     }
 
     static func text(_ activity: TurnActivity) -> String {

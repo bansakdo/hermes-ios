@@ -106,6 +106,27 @@ final class ChatRowSmokeTests: XCTestCase {
         }))
     }
 
+    /// 도구 묶음 칸: 도는 중 알약·요약 줄, 줄을 누르면(runKey) 목록, 목록 한 줄을 누르면(toolKey) 카드. 입력 중 `생각 중` 칸.
+    func testToolRunRowsRenderLiveSettledAndExpanded() {
+        let ok = message("t1", .tool, "") { $0.tool = ToolCall(name: "read_file", summary: "read_file a/config.yaml", status: "ok", durationMs: 200) }
+        let failed = message("t2", .tool, "") {
+            $0.tool = ToolCall(name: "terminal", args: #"{"command": "ls"}"#, status: "failed", result: "{\"output\": \"denied\"}")
+        }
+        let legacy = message("lt", .tool, "옛 도구 줄")
+        let running = message("t3", .tool, "") { $0.tool = ToolCall(name: "web_search", summary: "web_search hermes", status: "running") }
+        render(ChatRowModel(id: "tools:t1", content: .tools(ToolRun(id: "t1", messages: [ok, running], live: true))))
+        let settled = ChatRowModel(id: "tools:t1", content: .tools(ToolRun(id: "t1", messages: [ok, failed, legacy])))
+        let line = render(settled)
+        memory.toggle(ChatRowMemory.runKey("t1"))
+        let list = render(settled)
+        XCTAssertGreaterThan(list, line + 100, "펼치면 도구 목록 세 줄")
+        memory.toggle(ChatRowMemory.toolKey("t2"))
+        XCTAssertGreaterThan(render(settled), list + 30, "목록 한 줄을 누르면 그 자리에 카드")
+        render(ChatRowModel(id: ChatRowModel.typingId, content: .typing))
+        let group = ChatRowContext(isGroup: true, groupNames: ["coder": "코더"])
+        render(ChatRowModel(id: "tools:t1", content: .tools(ToolRun(id: "t1", messages: [ok], author: "coder")), context: group))
+    }
+
     func testTurnActivityGroupRendersExpandedAndFolded() {
         let tool = message("t1", .tool, "") { $0.tool = ToolCall(name: "terminal", status: "ok") }
         let middle = message("a0", .assistant, "중간 답")
