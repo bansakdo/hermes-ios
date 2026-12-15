@@ -1101,6 +1101,70 @@ class ProfileAutoRouteApiTest(ServerTestBase):
         self.assertEqual((resp.status, *self._fields(body)), (202, None, "none", []))
         self.assertEqual(await self._sources(), [("서버", None)] * 3)
 
+    def _settings_ready(self):
+        self.adapter.catalog = ModelCatalog(lambda: CATALOG)
+        self.profiles.catalogs["ops"] = ModelCatalog(lambda: PinnedSettingsApiTest.PROFILE_CATALOG)
+        self.adapter.QUEUE_POLL_FAST = self.adapter.QUEUE_POLL_SLOW = 0.005
+        self.adapter.QUEUE_START_TIMEOUT = 0.02
+        self.addAsyncCleanup(self.adapter.disconnect)
+
+    async def test_auto_picked_profile_takes_a_model_it_offers(self):
+        self._settings_ready()
+        self.judge({"profile": "ops", "confidence": 0.9, "candidates": ["ops"]})
+        resp, body = await self._post(text="서버가 느려", model={"provider": "anthropic", "id": "claude-x"},
+                                      reasoning="high")
+        self.assertEqual((resp.status, *self._fields(body)), (202, "ops", "auto", []), body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "anthropic", "id": "claude-x"}, "high"))
+        await asyncio.sleep(0.2)
+        self.assertEqual([(e.text, e.source.profile) for e in self.handled],
+                         [("/model claude-x --provider anthropic --session", "ops"), ("/reasoning high", "ops"),
+                          ("서버가 느려", "ops")])
+
+    async def test_auto_picked_profile_falls_back_to_its_default_without_an_error(self):
+        self._settings_ready()
+        self.judge({"profile": "ops", "confidence": 0.9, "candidates": ["ops"]})
+        # A default-catalog model that ops does not offer: the whole choice falls back to ops' default.
+        resp, body = await self._post(text="서버가 느려", client_msg_id="k1",
+                                      model={"provider": "custom:local", "id": "wide"}, reasoning="high")
+        self.assertEqual((resp.status, *self._fields(body)), (202, "ops", "auto", []), body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), (None, None))
+        # An offered model with an effort it lacks: the model applies, the effort falls back.
+        resp, body = await self._post(text="서버가 또 느려", client_msg_id="k2",
+                                      model={"provider": "anthropic", "id": "claude-x"}, reasoning="medium")
+        self.assertEqual(resp.status, 202, body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "anthropic", "id": "claude-x"}, None))
+        await asyncio.sleep(0.2)
+        self.assertEqual([e.text for e in self.handled],
+                         ["서버가 느려", "/model claude-x --provider anthropic --session", "/reasoning reset", "서버가 또 느려"])
+
+    async def test_a_resend_during_the_catalog_await_creates_nothing_more(self):
+        self._settings_ready()
+        self.judge({"profile": "ops", "confidence": 0.9, "candidates": ["ops"]})
+        slow = self.profiles.catalog
+
+        async def slow_catalog(name):
+            await asyncio.sleep(0.05)
+            return await slow(name)
+        self.profiles.catalog = slow_catalog
+        # A model ops does not offer: the check returns nothing to apply, after an await all the same.
+        body = {"chat_id": None, "text": "서버가 느려", "client_msg_id": "k1",
+                "model": {"provider": "custom:local", "id": "wide"}}
+        first, second = await asyncio.gather(*(self.client.post("/messages", json=body, headers=AUTH) for _ in range(2)))
+        a, b = await first.json(), await second.json()
+        self.assertEqual((first.status, second.status), (202, 202))
+        self.assertEqual(a["chat_id"], b["chat_id"])
+        self.assertEqual(len([c for c in self.store.list_conversations() if c["profile"] == "ops"]), 1)
+
+    async def test_auto_without_a_profile_pick_uses_the_default_catalog(self):
+        self._settings_ready()
+        resp, body = await self._post(text="hi", model={"provider": "custom:local", "id": "wide"}, reasoning="high")
+        self.assertEqual((resp.status, *self._fields(body)), (202, None, "none", []), body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "custom:local", "id": "wide"}, "high"))
+
     async def test_auto_pick_that_is_no_longer_selectable_is_the_default(self):
         self.profiles.app_chat.discard("ops")  # app chat turned off between the card read and the create
         self.judge({"profile": "ops", "confidence": 0.99})
@@ -1269,6 +1333,133 @@ class PinnedSettingsApiTest(ServerTestBase):
         gone = self.store.create_conversation("x", profile="gone")["chat_id"]
         status, body = await self._put(gone, {"reasoning": "low"})
         self.assertEqual((status, body), (409, {"error": "profile unavailable"}))
+
+
+class NewChatSettingsApiTest(ServerTestBase):
+    """POST /messages ``model`` / ``reasoning``: the first message of a new conversation starts it on that model and
+    effort (checked against the chosen profile's catalog, handed to core before the message). Ignored for a message
+    that goes into an existing conversation."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.adapter.gateway_runner = FakeRunner()
+        self.adapter.load_served_profiles = lambda: frozenset({"default", "support"})
+        self.adapter.catalog = ModelCatalog(lambda: CATALOG)
+        self.adapter.profiles = FakeProfiles(
+            catalogs={"support": ModelCatalog(lambda: PinnedSettingsApiTest.PROFILE_CATALOG)})
+        self.adapter.QUEUE_POLL_FAST = self.adapter.QUEUE_POLL_SLOW = 0.005
+        self.adapter.QUEUE_START_TIMEOUT = 0.02
+        self.addAsyncCleanup(self.adapter.disconnect)
+        self.existing = self.store.create_conversation("existing")
+        self.router = FakeRouter(RouteDecision("existing", self.existing["chat_id"], 0.95, "r"))
+        self.adapter.router = self.router
+
+    async def _post(self, **body):
+        body.setdefault("chat_id", None)
+        resp = await self.client.post("/messages", json=body, headers=AUTH)
+        return resp, await resp.json()
+
+    async def test_first_message_starts_the_chat_on_the_chosen_model(self):
+        resp, body = await self._post(text="hello", client_msg_id="n1", profile="default",
+                                      model={"provider": "custom:local", "id": "wide"}, reasoning="high")
+        self.assertEqual((resp.status, body["routed"]), (202, "new"), body)
+        chat = body["chat_id"]
+        conv = self.store.get_conversation(chat)
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "custom:local", "id": "wide"}, "high"))
+        await asyncio.sleep(0.2)
+        # The settings go to core before the first message (it waited behind them).
+        self.assertEqual([e.text for e in self.handled],
+                         ["/model wide --provider custom:local --session", "/reasoning high", "hello"])
+        self.assertTrue(all(e.source.chat_id == chat for e in self.handled))
+        settings = await (await self.client.get(f"/conversations/{chat}/settings", headers=AUTH)).json()
+        self.assertEqual(settings, {"model": {"provider": "custom:local", "id": "wide"}, "reasoning": "high"})
+
+    async def test_pinned_profile_checks_its_own_catalog(self):
+        resp, body = await self._post(text="hi", profile="support",
+                                      model={"provider": "anthropic", "id": "claude-x"}, reasoning="high")
+        self.assertEqual(resp.status, 202, body)
+        await asyncio.sleep(0.2)
+        self.assertEqual([(e.text, e.source.profile) for e in self.handled],
+                         [("/model claude-x --provider anthropic --session", "support"),
+                          ("/reasoning high", "support"), ("hi", "support")])
+
+    async def test_reasoning_alone_keeps_the_default_model(self):
+        resp, body = await self._post(text="hi", profile="default", reasoning="low")
+        self.assertEqual(resp.status, 202, body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), (None, "low"))
+        await asyncio.sleep(0.2)
+        self.assertEqual([e.text for e in self.handled], ["/reasoning low", "hi"])
+
+    async def test_invalid_settings_are_refused_and_create_nothing(self):
+        bad = [
+            ({"model": {"provider": "nope", "id": "x"}}, "unknown model"),
+            ({"model": {"provider": "anthropic", "id": "claude-x"}}, "unknown model"),  # support's, not default's
+            ({"model": "wide"}, "model must be null or {provider, id}"),
+            ({"reasoning": 3}, "reasoning must be a string or null"),
+            ({"reasoning": "ultra"}, "reasoning not offered by this model"),
+            ({"model": {"provider": "custom:local", "id": "plain"}, "reasoning": "low"},
+             "reasoning not offered by this model"),
+        ]
+        for extra, error in bad:
+            resp, body = await self._post(text="hi", profile="default", **extra)
+            self.assertEqual((resp.status, body), (400, {"error": error}), extra)
+        self.assertEqual(len(self.store.list_conversations()), 1)
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.handled, [])
+
+    async def test_ignored_when_the_message_goes_into_an_existing_chat(self):
+        chat = self.existing["chat_id"]
+        resp, body = await self._post(chat_id=chat, text="a", model={"provider": "custom:local", "id": "wide"},
+                                      reasoning="high")
+        self.assertEqual((resp.status, body["routed"]), (202, "existing"))
+        resp, body = await self._post(text="b", model={"provider": "custom:local", "id": "wide"})  # router attaches
+        self.assertEqual((resp.status, body["routed"], body["chat_id"]), (202, "existing", chat))
+        conv = self.store.get_conversation(chat)
+        self.assertEqual((conv["model"], conv["reasoning"]), (None, None))
+        await asyncio.sleep(0.2)
+        self.assertEqual([e.text for e in self.handled], ["a", "b"])
+
+    async def test_without_settings_nothing_changes(self):
+        for extra in ({}, {"model": None, "reasoning": None}):
+            self.handled.clear()
+            resp, body = await self._post(text="hi", profile="default", **extra)
+            self.assertEqual(resp.status, 202, body)
+            conv = self.store.get_conversation(body["chat_id"])
+            self.assertEqual((conv["model"], conv["reasoning"]), (None, None))
+            await asyncio.sleep(0.1)
+            self.assertEqual([e.text for e in self.handled], ["hi"])
+
+
+    async def test_catalog_failure_on_a_chosen_profile_is_a_400_the_app_can_answer(self):
+        def boom():
+            raise RuntimeError("down")
+
+        self.adapter.catalog = ModelCatalog(boom)
+        with self.assertLogs("hermes_app.server", "WARNING"):
+            resp, body = await self._post(text="hi", profile="default", reasoning="high")
+        self.assertEqual((resp.status, body), (400, {"error": "model settings unavailable"}))
+        self.assertEqual(len(self.store.list_conversations()), 1)
+        resp, body = await self._post(text="hi", profile="default")  # without a choice it goes through
+        self.assertEqual(resp.status, 202)
+
+    async def test_malformed_settings_are_ignored_where_they_are_not_used(self):
+        resp, body = await self._post(chat_id=self.existing["chat_id"], text="a", model="wide", reasoning=3)
+        self.assertEqual((resp.status, body["routed"]), (202, "existing"), body)
+        resp, body = await self._post(text="b", model="wide")  # the router attaches it to the existing chat
+        self.assertEqual((resp.status, body["chat_id"]), (202, self.existing["chat_id"]), body)
+
+    async def test_settings_of_a_chat_removed_after_the_attachment_race_are_dropped(self):
+        def lost_race(*args, **kwargs):
+            raise ValueError("claimed")
+
+        self.adapter.store_user_message = lost_race
+        resp, body = await self._post(text="hi", profile="default", reasoning="high")
+        self.assertEqual((resp.status, body), (400, {"error": "attachment_ids are unknown or already used"}))
+        self.assertEqual(len(self.store.list_conversations()), 1)
+        self.assertEqual(self.adapter._settings_pending, {})
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.handled, [])
 
 
 class AttachmentsApiTest(ServerTestBase):

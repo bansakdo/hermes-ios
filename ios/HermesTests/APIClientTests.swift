@@ -437,6 +437,25 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(body["profile"], "자동이면 profile을 보내지 않는다")
     }
 
+    func testSendIncludesModelAndReasoningOnlyWhenSet() async throws {
+        let json = #"{"chat_id":"c_9","routed":"new","message":{"id":"m1","chat_id":"c_9","role":"user","content":"x","status":"final","created_at":"a","updated_at":"b","client_msg_id":"k1"}}"#
+        StubURLProtocol.handler = { _ in (202, Data(json.utf8)) }
+        _ = try await client.send(chatId: nil, text: "x", clientMsgId: "k1", route: false, profile: "default",
+                                  settings: ChatSettings(model: ModelRef(provider: "openai", id: "gpt-x"), reasoning: "high"))
+        var body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(StubURLProtocol.lastBody)) as? [String: Any])
+        XCTAssertEqual(body["model"] as? [String: String], ["provider": "openai", "id": "gpt-x"])
+        XCTAssertEqual(body["reasoning"] as? String, "high")
+        _ = try await client.send(chatId: nil, text: "x", clientMsgId: "k2", route: false, profile: "default",
+                                  settings: ChatSettings(model: nil, reasoning: "low"))
+        body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(StubURLProtocol.lastBody)) as? [String: Any])
+        XCTAssertNil(body["model"], "고르지 않은 쪽은 키를 보내지 않는다")
+        XCTAssertEqual(body["reasoning"] as? String, "low")
+        _ = try await client.send(chatId: nil, text: "x", clientMsgId: "k3", route: true)
+        body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(StubURLProtocol.lastBody)) as? [String: Any])
+        XCTAssertNil(body["model"])
+        XCTAssertNil(body["reasoning"])
+    }
+
     func testSendIncludesSecretOnlyForANewChat() async throws {
         let json = #"{"chat_id":"s_1","routed":"new","message":{"id":"m1","chat_id":"s_1","role":"user","content":"x","status":"final","created_at":"a","updated_at":"b","client_msg_id":"k1"}}"#
         StubURLProtocol.handler = { _ in (202, Data(json.utf8)) }

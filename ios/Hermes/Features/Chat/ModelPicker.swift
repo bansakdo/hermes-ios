@@ -111,6 +111,90 @@ enum ModelPickerDraft {
     }
 }
 
+/// 새 대화 화면의 모델 칩 규칙(순수). 설정 nil은 고른 프로필의 기본 모델·강도다.
+enum NewChatModel {
+    /// 칩을 둘 수 있는지: 프로필을 지원하는 서버의 일반 새 대화. `자동`(nil)은 기본 프로필의 모델 목록으로 고른다
+    /// (서버가 고른 프로필에 그 모델이 없으면 그 프로필의 기본을 쓴다). 시크릿은 아니다.
+    static func showsChip(supported: Bool, secret: Bool) -> Bool {
+        supported && !secret
+    }
+
+    /// 프로필 기본에서 바꿨는지(칩에 테두리).
+    static func isChanged(_ settings: ChatSettings?) -> Bool {
+        guard let settings else { return false }
+        return settings.model != nil || settings.reasoning != nil
+    }
+
+    /// 프로필을 바꾸면 그 프로필의 기본으로 돌아간다(고른 모델은 앞 프로필의 목록에 있던 것이다).
+    static func settings(afterProfileChange old: String?, to new: String?, current: ChatSettings?) -> ChatSettings? {
+        old == new ? current : nil
+    }
+
+    /// 첫 메시지에 실어 보낼 설정: 기본에서 바꿨을 때만.
+    static func requestSettings(_ settings: ChatSettings?) -> ChatSettings? {
+        isChanged(settings) ? settings : nil
+    }
+
+    /// VoiceOver 이름: `모델 <모델> · <강도>`, 바꿨으면 `, 바뀜`.
+    static func accessibilityLabel(settings: ChatSettings?, catalog: ModelCatalog?) -> String {
+        let text = "모델 \(ModelChip.text(settings: settings, catalog: catalog))"
+        return isChanged(settings) ? "\(text), 바뀜" : text
+    }
+}
+
+/// 칩 모양: 늘 한 줄 `모델 · 강도`이고, 길면 모델 이름 끝만 `…`로 줄인다. changed면 accent 테두리(기본에서 바꿈).
+private struct ModelChipLabel: View {
+    let parts: ModelChip.Parts
+    var changed = false
+
+    var body: some View {
+        ModelChipLayout {
+            Text(parts.model)
+                .foregroundStyle(Theme.strong)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            HStack(spacing: 4) {
+                if !parts.suffix.isEmpty { Text(parts.suffix).foregroundStyle(Theme.muted).lineLimit(1) }
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
+            }
+            .fixedSize()
+        }
+        .font(.footnote.weight(.medium))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Theme.chip, in: Capsule())
+        .overlay { if changed { Capsule().strokeBorder(Theme.accent, lineWidth: 1.5) } }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+}
+
+/// 새 대화 입력창 아래 줄, 프로필 칩 옆의 모델 칩. 고른 값은 화면 상태로만 두고 첫 메시지와 함께 보낸다.
+struct NewChatModelChipButton: View {
+    @Environment(ChatStore.self) private var store
+    /// 고른 프로필("default" = 기본, nil = 자동: 기본 프로필의 모델 목록).
+    let profile: String?
+    @Binding var selection: ChatSettings?
+    @State private var showSheet = false
+
+    var body: some View {
+        let catalog = store.catalog(forProfile: profile)
+        Button { showSheet = true } label: {
+            ModelChipLabel(parts: ModelChip.parts(settings: selection, catalog: catalog),
+                           changed: NewChatModel.isChanged(selection))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(NewChatModel.accessibilityLabel(settings: selection, catalog: catalog))
+        .accessibilityIdentifier("chat.newChatModelChip")
+        .task(id: profile) { await store.loadCatalog(forProfile: profile) }
+        .sheet(isPresented: $showSheet) {
+            ModelPickerSheet(newChatProfile: profile, selection: $selection)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+}
+
 /// 입력창 아래 줄 `+` 옆의 작은 칩. 늘 한 줄 `모델 · 강도`이고, 길면 모델 이름 끝만 `…`로 줄인다. 누르면 선택 시트가 열린다.
 struct ModelChipButton: View {
     @Environment(ChatStore.self) private var store
@@ -120,23 +204,7 @@ struct ModelChipButton: View {
     var body: some View {
         let parts = ModelChip.parts(settings: store.chatSettings[chatId], catalog: store.catalog(for: chatId))
         Button { showSheet = true } label: {
-            ModelChipLayout {
-                Text(parts.model)
-                    .foregroundStyle(Theme.strong)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                HStack(spacing: 4) {
-                    if !parts.suffix.isEmpty { Text(parts.suffix).foregroundStyle(Theme.muted).lineLimit(1) }
-                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
-                }
-                .fixedSize()
-            }
-            .font(.footnote.weight(.medium))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Theme.chip, in: Capsule())
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            ModelChipLabel(parts: parts)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(parts.text)
@@ -154,16 +222,37 @@ struct ModelChipButton: View {
 }
 
 struct ModelPickerSheet: View {
+    /// 무엇의 설정인지: 있는 대화(서버에 저장) 또는 아직 없는 새 대화(고른 값만 돌려주고 첫 메시지와 함께 간다).
+    enum Target {
+        case chat(String)
+        case newChat(profile: String?, selection: Binding<ChatSettings?>)
+    }
+
     @Environment(ChatStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    let chatId: String
+    let target: Target
     @State private var draft = ChatSettings(model: nil, reasoning: nil)
     @State private var original = ChatSettings(model: nil, reasoning: nil)
     @State private var saving = false
     @State private var saveFailed = false
     @State private var path: [ModelPickerRoute] = []
 
-    private var catalog: ModelCatalog? { store.catalog(for: chatId) }
+    init(chatId: String) { target = .chat(chatId) }
+    init(newChatProfile profile: String?, selection: Binding<ChatSettings?>) {
+        target = .newChat(profile: profile, selection: selection)
+    }
+
+    private var chatId: String? {
+        if case .chat(let id) = target { return id }
+        return nil
+    }
+
+    private var catalog: ModelCatalog? {
+        switch target {
+        case .chat(let id): store.catalog(for: id)
+        case .newChat(let profile, _): store.catalog(forProfile: profile)
+        }
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -180,7 +269,12 @@ struct ModelPickerSheet: View {
                                 .font(.footnote.weight(.medium)).foregroundStyle(Theme.warn)
                                 .accessibilityIdentifier("modelSheet.saveFailed")
                         }
-                        Text("이 대화에만 적용").font(.footnote).foregroundStyle(Theme.muted).padding(.top, 4)
+                        Text(chatId == nil ? "첫 메시지부터 적용 · 이 대화에만" : "이 대화에만 적용").font(.footnote).foregroundStyle(Theme.muted).padding(.top, 4)
+                        if case .newChat(nil, _) = target {
+                            Text("자동 · 연결된 프로필에 없는 모델이면 그 프로필 기본")
+                                .font(.footnote).foregroundStyle(Theme.muted)
+                                .accessibilityIdentifier("modelSheet.autoNote")
+                        }
                     } else {
                         Text("불러오기 실패").foregroundStyle(Theme.muted).frame(maxWidth: .infinity).padding(.top, 40)
                     }
@@ -190,27 +284,28 @@ struct ModelPickerSheet: View {
             .background(Theme.bg)
             .navigationTitle("모델")
             .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .bottom) {
-                Button { Task { await finish() } } label: {
-                    Text("완료").font(.headline).frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundStyle(Theme.onPrimary)
-                        .background(Theme.primary, in: RoundedRectangle(cornerRadius: 22))
+            .toolbar {
+                ConfirmToolbarItem(label: "완료", identifier: "modelSheet.done", disabled: saving) {
+                    Task { await finish() }
                 }
-                .disabled(saving)
-                .padding()
-                .background(Theme.bg)
-                .accessibilityIdentifier("modelSheet.done")
             }
         }
         .task {
             // 시트를 열 때마다 목록을 새로 받는다(5분 넘게 들고 있던 목록이면 모델이 바뀌었을 수 있다). 실패하면 있던 목록을 쓴다.
-            await store.loadCatalog(for: chatId, refresh: true)
-            var current = store.chatSettings[chatId]
-            if current == nil { current = await store.settings(for: chatId) }
-            if let current { (draft, original) = ModelPickerDraft.reconcile(draft: draft, original: original, incoming: current) }
+            switch target {
+            case .chat(let chatId):
+                await store.loadCatalog(for: chatId, refresh: true)
+                var current = store.chatSettings[chatId]
+                if current == nil { current = await store.settings(for: chatId) }
+                if let current { (draft, original) = ModelPickerDraft.reconcile(draft: draft, original: original, incoming: current) }
+            case .newChat(let profile, let selection):
+                let current = selection.wrappedValue ?? ChatSettings(model: nil, reasoning: nil)
+                (draft, original) = (current, current)
+                await store.loadCatalog(forProfile: profile, refresh: true)
+            }
         }
         // 코어가 모델 변경을 거절해 되돌렸으면 열려 있는 시트도 그 값으로 맞춘다(사용자가 고르던 중이면 고른 값은 둔다).
-        .onChange(of: store.chatSettings[chatId]) { _, new in
+        .onChange(of: chatId.flatMap { store.chatSettings[$0] }) { _, new in
             if let new { (draft, original) = ModelPickerDraft.reconcile(draft: draft, original: original, incoming: new) }
         }
     }
@@ -226,9 +321,14 @@ struct ModelPickerSheet: View {
         }
     }
 
-    /// 바꾼 경우에만 저장한다. 저장 결과는 입력창 위 배너로 알린다.
+    /// 바꾼 경우에만 저장한다. 저장 결과는 입력창 위 배너로 알린다. 새 대화는 고른 값만 돌려준다(보낼 때 함께 간다).
     private func finish() async {
         guard draft != original else { dismiss(); return }
+        guard let chatId else {
+            if case .newChat(_, let selection) = target { selection.wrappedValue = NewChatModel.isChanged(draft) ? draft : nil }
+            dismiss()
+            return
+        }
         saving = true
         saveFailed = false
         let ok = await store.updateSettings(draft, for: chatId)

@@ -1154,6 +1154,40 @@ def _SECRET_COMMAND_BLOCKED() -> web.Response:
     return web.json_response({"error": "secret_command_blocked"}, status=400)
 
 
+# The first message's settings could not be checked (catalog failure): a 400 the app answers by letting the user
+# choose again (or send without a model), not a 500 that a retry would repeat.
+_FIRST_SETTINGS_UNCHECKED = "model settings unavailable"
+
+
+async def _new_chat_settings(adapter, profile: str | None,
+                             settings: tuple[dict | None, str | None] | web.Response, *,
+                             strict: bool = True) -> tuple[dict | None, str | None] | web.Response | None:
+    """The first message's model / reasoning checked against the catalog of the profile the new conversation is
+    pinned to (None: the default catalog). None when nothing (left) to apply.
+    ``strict`` (the client chose the profile): a choice the catalog does not offer is a 400. Otherwise (the routers
+    picked the profile, the client chose from the default catalog) what that profile does not offer falls back to
+    its default without an error: an unknown model drops the whole choice, an effort the model lacks drops only it.
+    ``settings`` is _settings_body's result: a malformed body is answered here, only when a conversation is created."""
+    if isinstance(settings, web.Response):
+        return settings
+    model, reasoning = settings
+    if model is None and reasoning is None:
+        return None
+    try:
+        catalog = adapter.catalog if profile is None else await adapter.profiles.catalog(profile)
+        if not strict and model is not None and await catalog.find(model["provider"], model["id"]) is None:
+            return None
+        checked = await _checked_settings(catalog, model, reasoning, reasoning_given=strict)
+    except ProfileError:
+        return web.json_response({"error": "profile unavailable"}, status=409) if strict else None
+    except Exception as exc:
+        logger.warning("hermes-app: first-message settings not checked (%s)", type(exc).__name__)
+        return _bad_request(_FIRST_SETTINGS_UNCHECKED) if strict else None
+    if not isinstance(checked, web.Response) and checked == (None, None):
+        return None
+    return checked
+
+
 async def post_message(request: web.Request) -> web.Response:
     adapter = request.app[_ADAPTER]
     body = await _json_body(request)
@@ -1190,6 +1224,14 @@ async def post_message(request: web.Request) -> web.Response:
         return _bad_request("a secret conversation takes no profile")
     if secret_flag and text.lstrip().startswith("/"):  # see _SECRET_COMMAND_BLOCKED
         return _SECRET_COMMAND_BLOCKED()
+    # ``model`` / ``reasoning`` start a NEW conversation on that model and effort (as PUT .../settings would right
+    # after): checked strictly (400) against an explicitly chosen profile, leniently (fall back to the default)
+    # against a profile the routers picked. Ignored when the message goes into an existing conversation (chat_id
+    # given, or the router attaches it) and for a secret conversation (its profile's own settings apply).
+    # A malformed choice is refused only where it would be used (_new_chat_settings).
+    first_settings = _settings_body(body)
+    settings_chosen = isinstance(first_settings, web.Response) or first_settings != (None, None)
+    chosen_settings = None
     # ``profile`` pins a NEW conversation to a served Hermes profile ("default" = none). An existing conversation
     # keeps the profile it started with (its session key depends on it), so a different one is refused.
     profile_given = body.get("profile") is not None
@@ -1220,6 +1262,9 @@ async def post_message(request: web.Request) -> web.Response:
         if profile is not None and (profile == adapter.secret_profile  # reserved for secret conversations
                                     or not await _profile_selectable(adapter, profile)):
             return _bad_request("profile not available")
+        chosen_settings = await _new_chat_settings(adapter, profile, first_settings)
+        if isinstance(chosen_settings, web.Response):
+            return chosen_settings
         existing = adapter.store.get_message_by_client_msg_id(client_msg_id)  # a resend that won the await
         if existing is not None:
             return _retried(request.app, adapter, existing)
@@ -1256,6 +1301,14 @@ async def post_message(request: web.Request) -> web.Response:
                     return _retried(request.app, adapter, existing)
                 profile, profile_route = pdecision.profile, "auto"
         if chat_id is None:
+            # The routers picked the profile: what it does not offer falls back to its default (no 400).
+            chosen_settings = await _new_chat_settings(adapter, profile, first_settings, strict=False)
+            if isinstance(chosen_settings, web.Response):
+                return chosen_settings
+            if settings_chosen:  # a resend that won the catalog await (whatever it returned)
+                existing = adapter.store.get_message_by_client_msg_id(client_msg_id)
+                if existing is not None:
+                    return _retried(request.app, adapter, existing)
             chat_id = adapter.store.create_conversation(profile=profile)["chat_id"]
             created_chat = True
     elif not isinstance(chat_id, str):
@@ -1280,6 +1333,11 @@ async def post_message(request: web.Request) -> web.Response:
     else:
         routed = "existing"
         profile = conv["profile"]
+    if created_chat and chosen_settings is not None:
+        # Stored and marked for core before the message is stored: the message then queues behind /model, /reasoning.
+        model, reasoning = chosen_settings
+        adapter.store.set_settings(chat_id, model=model, reasoning=reasoning)
+        adapter.apply_settings(chat_id, model=model is not None, reasoning=reasoning is not None or model is not None)
     # Store + publish before answering; only the Hermes hand-off runs in the background.
     try:
         msg, is_new = adapter.store_user_message(
@@ -1287,6 +1345,7 @@ async def post_message(request: web.Request) -> web.Response:
             profile_route=profile_route if profile_route != "none" else None, via=via)
     except ValueError:  # another request claimed an attachment meanwhile
         if created_chat:
+            adapter.discard_settings(chat_id)  # nothing goes to core for it
             adapter.store.delete_conversation(chat_id)  # no empty conversation left behind
         return _bad_request("attachment_ids are unknown or already used")
     if msg is None:  # the conversation was deleted meanwhile
@@ -1516,6 +1575,35 @@ async def get_settings(request: web.Request) -> web.Response:
     return web.json_response(public_settings(conv))
 
 
+def _settings_body(body: dict) -> tuple[dict | None, str | None] | web.Response:
+    """The ``model`` / ``reasoning`` keys of a settings body, shape-checked (a missing key reads as null)."""
+    raw, reasoning = body.get("model"), body.get("reasoning")
+    model = None
+    if raw is not None:
+        if not (isinstance(raw, dict) and isinstance(raw.get("provider"), str) and isinstance(raw.get("id"), str)):
+            return _bad_request("model must be null or {provider, id}")
+        model = {"provider": raw["provider"], "id": raw["id"]}
+    if reasoning is not None and not isinstance(reasoning, str):
+        return _bad_request("reasoning must be a string or null")
+    return model, reasoning
+
+
+async def _checked_settings(catalog, model: dict | None, reasoning: str | None, *,
+                            reasoning_given: bool) -> tuple[dict | None, str | None] | web.Response:
+    """Check a model / reasoning choice against ``catalog``: an unknown model or a level the (effective) model does
+    not offer is a 400. A level that was not asked for (``reasoning_given`` False) and does not fit is dropped.
+    Catalog failures raise (ProfileError for a profile that is gone): the caller answers them."""
+    if model is not None and await catalog.find(model["provider"], model["id"]) is None:
+        return _bad_request("unknown model")
+    entry = await catalog.effective_model(model and model["provider"], model and model["id"])
+    offered = [e["value"] for e in (entry or {}).get("efforts", [])]
+    if reasoning is not None and reasoning not in offered:
+        if reasoning_given:
+            return _bad_request("reasoning not offered by this model")
+        reasoning = None  # the stored level does not exist on the new model
+    return model, reasoning
+
+
 async def put_settings(request: web.Request) -> web.Response:
     """Set the chat's model and/or reasoning effort (null = Hermes default; a missing key stays as it is). A
     model change drops a stored effort the new model does not offer."""
@@ -1526,34 +1614,21 @@ async def put_settings(request: web.Request) -> web.Response:
         return _not_found()
     body = await _json_body(request)
     old = public_settings(conv)
-    model, reasoning = old["model"], old["reasoning"]
-    if "model" in body:
-        raw = body["model"]
-        if raw is None:
-            model = None
-        elif (isinstance(raw, dict) and isinstance(raw.get("provider"), str) and isinstance(raw.get("id"), str)):
-            model = {"provider": raw["provider"], "id": raw["id"]}
-        else:
-            return _bad_request("model must be null or {provider, id}")
-    if "reasoning" in body:
-        if body["reasoning"] is not None and not isinstance(body["reasoning"], str):
-            return _bad_request("reasoning must be a string or null")
-        reasoning = body["reasoning"]
+    parsed = _settings_body(body)
+    if isinstance(parsed, web.Response):
+        return parsed
+    model = parsed[0] if "model" in body else old["model"]
+    reasoning = parsed[1] if "reasoning" in body else old["reasoning"]
     try:
         catalog = await adapter.catalog_for(chat_id)  # a pinned conversation's profile catalog (D1)
-        if model is not None and await catalog.find(model["provider"], model["id"]) is None:
-            return _bad_request("unknown model")
-        entry = await catalog.effective_model(model and model["provider"], model and model["id"])
+        checked = await _checked_settings(catalog, model, reasoning, reasoning_given="reasoning" in body)
     except ProfileError:  # the conversation's profile is gone (deleted or renamed)
         return web.json_response({"error": "profile unavailable"}, status=409)
     except Exception as exc:
         return _catalog_unavailable(exc)
-    offered = [e["value"] for e in (entry or {}).get("efforts", [])]
-    if "reasoning" in body:
-        if reasoning is not None and reasoning not in offered:
-            return _bad_request("reasoning not offered by this model")
-    elif reasoning is not None and reasoning not in offered:
-        reasoning = None  # the stored level does not exist on the new model
+    if isinstance(checked, web.Response):
+        return checked
+    model, reasoning = checked
     model_changed, reasoning_changed = model != old["model"], reasoning != old["reasoning"]
     conv = adapter.store.set_settings(chat_id, model=model, reasoning=reasoning)
     if model_changed or reasoning_changed:

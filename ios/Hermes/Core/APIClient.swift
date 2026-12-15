@@ -54,8 +54,10 @@ protocol HermesAPI: Sendable {
     /// profile: 새 대화를 이 프로필로 고정한다("default" = 기본). nil이면 서버가 자동 연결을 판단한다.
     /// via: 음성 통화에서 말로 보낸 메시지면 "voice"(서버가 저장하고 말투 안내를 붙인다). 아니면 nil.
     /// secret: 새 대화를 시크릿 대화로 시작한다(chatId nil일 때만 보낸다). 시크릿 프로필이 없으면 .secretProfileMissing.
+    /// settings: 새 대화를 이 모델·추론 강도로 시작한다(값이 있는 키만 보낸다. 서버는 새 대화를 만들 때만 쓴다).
     func send(chatId: String?, text: String, clientMsgId: String, route: Bool,
-              attachmentIds: [String], profile: String?, via: String?, secret: Bool) async throws -> PostMessageResponse
+              attachmentIds: [String], profile: String?, via: String?, secret: Bool,
+              settings: ChatSettings?) async throws -> PostMessageResponse
     /// 음성 통화 시작·끝 표시(POST /conversations/{id}/call). 같은 call_id·event는 서버가 한 번만 남긴다.
     /// 끝은 durationS(초)를 함께 보낸다. 서버가 남긴 시스템 메시지를 돌려준다.
     func callMarker(chatId: String, event: String, callId: String, durationS: Int?) async throws -> ChatMessage
@@ -317,13 +319,15 @@ actor APIClient: HermesAPI {
 
     func send(chatId: String?, text: String, clientMsgId: String, route: Bool,
               attachmentIds: [String] = [], profile: String? = nil, via: String? = nil,
-              secret: Bool = false) async throws -> PostMessageResponse {
+              secret: Bool = false, settings: ChatSettings? = nil) async throws -> PostMessageResponse {
         var body: [String: Any] = ["chat_id": chatId as Any? ?? NSNull(), "text": text,
                                    "client_msg_id": clientMsgId, "route": route]
         if !attachmentIds.isEmpty { body["attachment_ids"] = attachmentIds }
         if let profile { body["profile"] = profile }
         if let via { body["via"] = via }
         if secret, chatId == nil { body["secret"] = true }
+        if let model = settings?.model { body["model"] = ["provider": model.provider, "id": model.id] }
+        if let reasoning = settings?.reasoning { body["reasoning"] = reasoning }
         let data = try await request("POST", "messages", body: body)
         return try decode(PostMessageResponse.self, data)
     }
