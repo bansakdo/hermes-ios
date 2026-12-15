@@ -261,6 +261,19 @@ def _is_core_failure(text: str) -> bool:
     return text.lstrip().startswith(_core_failure_prefixes())
 
 
+def _starts_new_session(event: MessageEvent) -> bool:
+    """The hand-off is core's ``/new`` (or its alias ``/reset``): it opens a fresh session for the chat."""
+    name = event.get_command()
+    if not name:
+        return False
+    try:
+        from hermes_cli.commands import resolve_command
+        command = resolve_command(name)
+    except Exception:
+        return name in ("new", "reset")
+    return command is not None and command.name == "new"
+
+
 _CORE_FLAG_DASHES = "-\u2012\u2013\u2014\u2015"  # core turns a leading Unicode dash into "--" (model_switch.py)
 
 
@@ -527,6 +540,10 @@ class HermesAppAdapter(BasePlatformAdapter):
         # Chats whose stored settings were already handed to core since this plugin started (core keeps its own
         # session overrides; after a plugin restart the first dispatch re-applies the stored ones).
         self._settings_synced: set[str] = set()
+        # Core session id each chat had when its stored settings were last checked: core keeps /model --session and
+        # /reasoning only for one conversation, so a new core session (/new or /reset, /resume, a suspended or
+        # compression-exhausted route) starts on the profile default and the stored settings must go in again.
+        self._settings_session: dict[str, str] = {}
         # Chats whose /model + /reasoning commands are being handed to core right now: messages queue behind them.
         self._settings_inflight: set[str] = set()
         # Failure text of core's reply to the plugin's own /model or /reasoning, per chat (until checked).
@@ -2106,6 +2123,7 @@ class HermesAppAdapter(BasePlatformAdapter):
         """Forget a settings hand-off that was marked but must not run (the conversation is removed right away)."""
         self._settings_pending.pop(chat_id, None)
         self._settings_synced.discard(chat_id)
+        self._settings_session.pop(chat_id, None)
 
     def apply_settings(self, chat_id: str, *, model: bool = True, reasoning: bool = True,
                        previous: dict | None = None) -> None:
@@ -2186,13 +2204,30 @@ class HermesAppAdapter(BasePlatformAdapter):
                     return False
         return ok
 
+    def _core_session_id(self, chat_id: str) -> str | None:
+        """The core session the chat's key points at now (None: no runner, no session yet, or unreadable)."""
+        peek = getattr(getattr(getattr(self, "gateway_runner", None), "session_store", None), "peek_session_id", None)
+        if not callable(peek):
+            return None
+        try:
+            sid = peek(self._source_session_key(self._source_for(chat_id)))
+        except Exception as exc:
+            logger.warning("hermes-app: core session of a chat unresolved (%s)", type(exc).__name__)
+            return None
+        return sid if isinstance(sid, str) and sid else None
+
     async def _sync_settings(self, chat_id: str) -> None:
-        """First hand-off to a chat since the plugin started: core's session overrides may be gone with a restart of
-        the plugin's pending state, so the stored non-default settings are sent again. If core refuses (or the
+        """First hand-off to a chat since the plugin started, or since core moved the chat to a new session (whose
+        overrides start empty): core's session overrides may be gone, so the stored non-default settings are sent
+        again. If core refuses (or the
         commands cannot be built) the owner's stored choice is kept and the chat stays unsynced: the next hand-off
         tries again (reverting here would turn a passing refusal, e.g. core's stale-code guard, into a silent reset
         to the default)."""
-        if chat_id in self._settings_synced:
+        current = self._core_session_id(chat_id)
+        recorded = self._settings_session.get(chat_id)
+        if current is not None:
+            self._settings_session[chat_id] = current
+        if chat_id in self._settings_synced and (recorded is None or current in (None, recorded)):
             return
         self._settings_synced.add(chat_id)
         conv = self.store.get_conversation(chat_id)
@@ -2274,6 +2309,8 @@ class HermesAppAdapter(BasePlatformAdapter):
                 message_id=msg["id"], raw_message=msg, **media,
             )
             await self.handle_message(event)
+            if _starts_new_session(event):  # core drops the session's /model and /reasoning: send them again
+                self._settings_synced.discard(chat_id)
         except Exception:
             self._turn_open.discard(chat_id)  # a hand-off that failed after processing started
             if context is not None:  # the retry must carry the report again

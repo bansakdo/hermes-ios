@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -1436,6 +1437,54 @@ class SettingsTest(AdapterTestBase):
         self.assertEqual([e.text for e in self.handled],
                          ["/model m --provider openrouter --session", "/reasoning low", "둘"])
         self.assertIn(self.chat, self.adapter._settings_synced)
+
+    async def test_reset_command_reapplies_stored_settings_before_the_next_message(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, "high")
+        commands = ["/model model-a --provider provider-a --session", "/reasoning high"]
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        for text, cid in (("/reset", "c2"), ("둘", "c3"), ("셋", "c4")):
+            await _submit(self.adapter, self.chat, text, cid)
+        # core's /reset opens a session on the profile default: the stored choice goes in again, once
+        self.assertEqual([e.text for e in self.handled], [*commands, "하나", "/reset", *commands, "둘", "셋"])
+
+    async def test_new_command_alias_and_bot_suffix_count_as_a_new_session(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        for text, cid in (("하나", "c1"), ("/NEW@bot", "c2"), ("둘", "c3")):
+            await _submit(self.adapter, self.chat, text, cid)
+        self.assertEqual([e.text for e in self.handled][-2:], ["/model model-a --provider provider-a --session", "둘"])
+
+    async def test_reset_without_stored_settings_sends_nothing_extra(self):
+        for text, cid in (("하나", "c1"), ("/reset", "c2"), ("둘", "c3")):
+            await _submit(self.adapter, self.chat, text, cid)
+        self.assertEqual([e.text for e in self.handled], ["하나", "/reset", "둘"])
+
+    async def test_core_session_change_reapplies_stored_settings_once(self):
+        sessions = {self.key: "session-1"}
+        self.adapter.gateway_runner = SimpleNamespace(session_store=SimpleNamespace(peek_session_id=sessions.get))
+        self._set({"provider": "provider-b", "id": "model-b"}, None)
+        command = "/model model-b --provider provider-b --session"
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        await _submit(self.adapter, self.chat, "둘", "c2")  # same session: nothing again
+        sessions[self.key] = "session-2"  # e.g. /resume or a suspended route replaced in core
+        await _submit(self.adapter, self.chat, "셋", "c3")
+        await _submit(self.adapter, self.chat, "넷", "c4")
+        self.assertEqual([e.text for e in self.handled], [command, "하나", "둘", command, "셋", "넷"])
+
+    async def test_gateway_restart_reapplies_stored_settings(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, "low")
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        restarted = HermesAppAdapter(PlatformConfig(enabled=True, extra={}), store=self.store, hub=self.hub)
+        restarted.catalog = FakeCatalog()
+        handled = []
+
+        async def handle(event):
+            handled.append(event)
+
+        restarted.handle_message = handle
+        await _submit(restarted, self.chat, "둘", "c2")
+        await _submit(restarted, self.chat, "셋", "c3")
+        self.assertEqual([e.text for e in handled],
+                         ["/model model-a --provider provider-a --session", "/reasoning low", "둘", "셋"])
 
     async def test_default_chat_sends_nothing_extra_on_first_dispatch(self):
         await _submit(self.adapter, self.chat, "안녕", "c1")
