@@ -36,6 +36,7 @@ final class ThemeTests: XCTestCase {
         (.secretBg, "EDEAE2", "08080F"),
         (.secretRule, "C9C4B8", "3A3A55"),
         (.toast, "E2EFF0", "272841"),
+        (.connected, "2E8A57", "5FBF8A"),
     ]
 
     private func rgba(_ color: UIColor) -> [CGFloat] {
@@ -53,8 +54,8 @@ final class ThemeTests: XCTestCase {
     }
 
     func testTokensMatchSpec() {
-        XCTAssertEqual(spec.count, 29)
-        XCTAssertEqual(Set(Theme.Token.allCases).count, 29)
+        XCTAssertEqual(spec.count, 30)
+        XCTAssertEqual(Set(Theme.Token.allCases).count, 30)
         for (token, light, dark) in spec {
             for (isDark, hex) in [(false, light), (true, dark)] {
                 let actual = rgba(Theme.uiColor(token, dark: isDark))

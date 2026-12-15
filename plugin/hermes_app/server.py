@@ -19,6 +19,9 @@ from .jobs import (INBOX_TARGET, LEGACY_TARGETS, NAME_MAX, PROMPT_MAX, RUNS_DEFA
                    job_view, same_schedule, schedule_to_core, schedule_to_spec, split_deliver, target_label)
 from .models import public_settings
 from .profiles import AVATAR_MAX_BYTES, ProfileError, ProfilesService, validated_name
+from .tool_mcp import McpService
+from .tool_plugins import PluginsService
+from .tool_routes import _TOOLS_MCP, _TOOLS_PLUGINS, ROUTES as _TOOL_ROUTES
 from .store import DISPATCH_QUEUED, MAX_ATTACHMENTS, public_attachment
 
 logger = logging.getLogger(__name__)
@@ -78,6 +81,10 @@ async def _auth_middleware(request: web.Request, handler):
     if request.path not in _PUBLIC_PATHS and not _authorized(request, request.app[_TOKEN]):
         return _unauthorized()
     return await handler(request)
+
+
+def _adapter_of(request: web.Request):
+    return request.app[_ADAPTER]
 
 
 async def _json_body(request: web.Request) -> dict:
@@ -1769,6 +1776,8 @@ def build_app(adapter, token: str, profiles: ProfilesService | None = None) -> w
     if profiles is not None:
         adapter.profiles = profiles
     app[_PROFILES] = adapter.profiles
+    app[_TOOLS_MCP] = McpService(adapter.profiles, served=adapter.served_profiles)
+    app[_TOOLS_PLUGINS] = PluginsService(adapter.profiles)
     app.on_shutdown.append(_on_shutdown_tasks(app))
     app.on_response_prepare.append(_no_store)
     routes = [
@@ -1845,7 +1854,7 @@ def build_app(adapter, token: str, profiles: ProfilesService | None = None) -> w
         ("PUT", "/devices/{token}/settings", put_device_settings),
         ("DELETE", "/devices/{token}", delete_device),
         ("GET", "/ws", ws_handler),
-    ]
+    ] + _TOOL_ROUTES
     for prefix in ("", _PREFIX):
         for method, path, handler in routes:
             app.router.add_route(method, prefix + path, handler)

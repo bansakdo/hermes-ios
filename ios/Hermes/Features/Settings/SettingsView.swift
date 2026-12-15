@@ -1,4 +1,4 @@
-// 구현 목적: 설정 첫 화면. 연결(서버 연결·서버 상태)과 앱(홈 화면·알림·프로필·음성 통화·터미널) 두 묶음의 목록이다.
+// 구현 목적: 설정 첫 화면. 연결(서버 연결·서버 상태)과 앱(홈 화면·알림·프로필·도구 연결·음성 통화·터미널) 두 묶음의 목록이다.
 // 설계(설정 정리 2026-11-29): 첫 화면에는 서버 주소·토큰을 보이지 않고 입력칸도 두지 않는다. 바꾸기는 서버 연결 화면의 시트에서 한다.
 import SwiftUI
 
@@ -83,6 +83,14 @@ struct SettingsView: View {
                         Label("프로필", systemImage: "person.2")
                     }
                     .accessibilityIdentifier("settings.profiles")
+                    if let toolsAPI = api as? ToolConnectionsAPI {
+                        NavigationLink {
+                            ToolConnectionsView(api: toolsAPI)
+                        } label: {
+                            Label("도구 연결", systemImage: "puzzlepiece.extension")
+                        }
+                        .accessibilityIdentifier("settings.tools")
+                    }
                     NavigationLink {
                         VoiceCallSettingsView(api: api)
                     } label: {

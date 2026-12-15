@@ -23,6 +23,9 @@ enum APIError: Error, Equatable {
     case handoffConflict(String)
     /// 시크릿 새 대화 요청의 409 `secret_profile_missing`: 서버에 시크릿 프로필이 없다(앱은 `시크릿 프로필 없음` 안내 후 일반으로 되돌린다).
     case secretProfileMissing
+    /// 도구 연결 API(`profiles/{name}/mcp…`·`profiles/{name}/plugins…`)의 409: 본문 error 코드
+    /// (`exists`·`plugin_owned`·`test_required`·`managed`·`protected`·`busy`).
+    case toolConflict(String)
 }
 
 /// ChatStore가 쓰는 서버 기능. 실제 구현은 APIClient.
@@ -202,6 +205,14 @@ actor APIClient: HermesAPI {
     static let requestTimeout: TimeInterval = 15
     /// 프로필 만들기·끄기·켜기: 서버가 게이트웨이의 서빙 변경이 끝날 때까지(코어 1.0은 최대 약 38초씩) 기다린다.
     static let profileLifecycleTimeout: TimeInterval = 90
+    /// MCP 연결 시험과 명령형 서버 추가(추가 직후 시험): 서버가 프로세스를 띄워 보는 시간.
+    static let toolTestTimeout: TimeInterval = 60
+    /// 플러그인 설치: 서버가 내려받고 의존성을 맞추는 시간.
+    static let pluginInstallTimeout: TimeInterval = 180
+    /// 플러그인 켜기·끄기·삭제: 서버가 같은 프로세스에서 플러그인을 띄우고 게이트웨이 다시 읽기를 기다린다(수십 초).
+    static let pluginToggleTimeout: TimeInterval = 90
+    /// MCP 추가(주소형)·켜기·도구 고르기·삭제: 서버는 재연결을 몇 초만 기다리지만, 플러그인 켜기가 쓰기 잠금을 잡고 있으면 그만큼 밀린다.
+    static let toolWriteTimeout: TimeInterval = 60
 
     private let settings: any ServerCredentials
     private let session: URLSession
@@ -729,6 +740,7 @@ actor APIClient: HermesAPI {
         case 400: throw APIError.badRequest(errorMessage(data))
         case 409:
             if isMemoryPath(path), errorMessage(data) == "changed" { throw APIError.memory("changed") }
+            if isToolPath(path) { throw APIError.toolConflict(errorMessage(data)) }
             if errorMessage(data) == "secret_profile_missing" { throw APIError.secretProfileMissing }
             if path.hasPrefix("jobs/") { throw jobConflict(data) }
             if path.hasPrefix("conversations/"), path.hasSuffix("/handoff") { throw APIError.handoffConflict(errorMessage(data)) }
@@ -746,6 +758,11 @@ actor APIClient: HermesAPI {
             throw APIError.server(501)
         default: throw APIError.server(http.statusCode)
         }
+    }
+
+    private static func isToolPath(_ path: String) -> Bool {
+        let parts = path.split(separator: "/")
+        return parts.count >= 3 && parts[0] == "profiles" && (parts[2] == "mcp" || parts[2] == "plugins")
     }
 
     private static func isMemoryPath(_ path: String) -> Bool {
@@ -784,6 +801,74 @@ actor APIClient: HermesAPI {
 
     private static func errorMessage(_ data: Data) -> String {
         (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? ""
+    }
+}
+
+extension APIClient: ToolConnectionsAPI {
+    func mcpServers(profile: String) async throws -> McpList {
+        try decode(McpList.self, try await request("GET", "profiles/\(profile)/mcp"))
+    }
+
+    func mcpDetail(profile: String, server: String) async throws -> McpDetail {
+        try decode(McpDetail.self, try await request("GET", "profiles/\(profile)/mcp/\(server)"))
+    }
+
+    func addMcpServer(profile: String, _ new: NewMcpServer) async throws -> McpCreateResult {
+        // 명령형은 추가 직후 연결 시험까지 하므로 시험 시간만큼 기다린다.
+        let timeout = new.transport == .stdio ? Self.toolTestTimeout : Self.toolWriteTimeout
+        return try decode(McpCreateResult.self, try await request("POST", "profiles/\(profile)/mcp", body: new.body, timeout: timeout))
+    }
+
+    func setMcpEnabled(profile: String, server: String, enabled: Bool) async throws -> McpMutation {
+        try decode(McpMutation.self, try await request("PUT", "profiles/\(profile)/mcp/\(server)/enabled", body: ["enabled": enabled],
+                                                       timeout: Self.toolWriteTimeout))
+    }
+
+    func setMcpTools(profile: String, server: String, include: [String]?, exclude: [String]?) async throws -> McpMutation {
+        let body: [String: Any] = ["include": include ?? NSNull(), "exclude": exclude ?? NSNull()]
+        return try decode(McpMutation.self, try await request("PUT", "profiles/\(profile)/mcp/\(server)/tools", body: body,
+                                                              timeout: Self.toolWriteTimeout))
+    }
+
+    func testMcpServer(profile: String, server: String) async throws -> McpTestResult {
+        try decode(McpTestResult.self, try await request("POST", "profiles/\(profile)/mcp/\(server)/test", timeout: Self.toolTestTimeout))
+    }
+
+    func deleteMcpServer(profile: String, server: String) async throws {
+        _ = try await request("DELETE", "profiles/\(profile)/mcp/\(server)", timeout: Self.toolWriteTimeout)
+    }
+
+    func plugins(profile: String) async throws -> [PluginItem] {
+        struct Body: Decodable { var plugins: [PluginItem] }
+        return try decode(Body.self, try await request("GET", "profiles/\(profile)/plugins")).plugins
+    }
+
+    func setPluginEnabled(profile: String, key: String, enabled: Bool) async throws -> PluginToggleResult {
+        try decode(PluginToggleResult.self,
+                   try await request("PUT", "profiles/\(profile)/plugins/enabled", body: ["key": key, "enabled": enabled],
+                                     timeout: Self.pluginToggleTimeout))
+    }
+
+    func savePluginEnv(profile: String, key: String, values: [String: String]) async throws -> PluginItem? {
+        struct Body: Decodable { var plugin: PluginItem? }
+        return try decode(Body.self, try await request("PUT", "profiles/\(profile)/plugins/env", body: ["key": key, "values": values])).plugin
+    }
+
+    func removePlugin(profile: String, key: String) async throws -> PluginActivation? {
+        struct Body: Decodable { var activation: PluginActivation? }
+        return try decode(Body.self, try await request("POST", "profiles/\(profile)/plugins/remove", body: ["key": key],
+                                                       timeout: Self.pluginToggleTimeout)).activation
+    }
+
+    func pluginCatalog(profile: String, query: String, limit: Int) async throws -> CatalogPage {
+        let q = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: String(limit))]
+        return try decode(CatalogPage.self, try await request("GET", "profiles/\(profile)/plugins/catalog", query: q))
+    }
+
+    func installPlugin(profile: String, catalogName: String, env: [String: String]) async throws -> PluginInstallResult {
+        try decode(PluginInstallResult.self,
+                   try await request("POST", "profiles/\(profile)/plugins/install",
+                                     body: ["catalog_name": catalogName, "env": env], timeout: Self.pluginInstallTimeout))
     }
 }
 

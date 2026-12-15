@@ -27,6 +27,8 @@ enum Theme {
         case secretRule
         /// 화면 아래 떠 있는 결과 알림(시크릿 대화 삭제됨) 바탕. 고른 행과 같은 accent 섞은 값(다크 #272841).
         case toast
+        /// 도구 연결의 연결됨 점(시안 2026-12-12, 다크 #5FBF8A). 라이트는 흰 바탕 위 3:1 이상이 되게 어둡게.
+        case connected
     }
 
     /// 0xRRGGBB와 알파. 알파는 탭 바·질문 테두리·막(scrim)만 1이 아니다.
@@ -72,6 +74,7 @@ enum Theme {
         case .secretBg: (RGBA(0xEDEAE2), RGBA(0x08080F))
         case .secretRule: (RGBA(0xC9C4B8), RGBA(0x3A3A55))
         case .toast: (RGBA(0xE2EFF0), RGBA(0x272841))
+        case .connected: (RGBA(0x2E8A57), RGBA(0x5FBF8A))
         }
     }
 
@@ -125,6 +128,8 @@ enum Theme {
     static let secretRule = color(.secretRule)
     /// 떠 있는 결과 알림 바탕.
     static let toast = color(.toast)
+    /// 도구 연결 목록의 연결됨·사용할 때 연결 점.
+    static let connected = color(.connected)
 
     /// 확인(✓) 버튼 반전색(사용자 결정 2026-11-25): 맞춤 브랜드색이 아니라 시스템 label을 바탕, systemBackground를 글리프로.
     /// 다크는 흰 바탕+어두운 ✓, 라이트는 검정 바탕+흰 ✓.

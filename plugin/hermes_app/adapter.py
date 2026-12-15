@@ -828,6 +828,18 @@ class HermesAppAdapter(BasePlatformAdapter):
             return self._store_inbox(content, metadata or {}, kind="notice")
         return self._store_outbound(chat_id, "system", content, metadata or {})
 
+    def log_tool_event(self, title: str, body: str) -> dict:
+        """A "notice" inbox item for a tool-connection change (command MCP added or enabled). The action has
+        succeeded already: a failing record is logged (type only) and returns {}."""
+        try:
+            item = self.store.add_inbox_item("notice", title, body)
+            self.hub.publish({"type": "inbox.created", "data": item})
+            self.notifier.inbox_created(item)
+            return item
+        except Exception as exc:
+            logger.warning("hermes-app: tool event record failed (%s)", type(exc).__name__)
+            return {}
+
     def _store_inbox(self, content: str, md: dict[str, Any], kind: str | None = None) -> SendResult:
         """Home-channel delivery (cron results, gateway notices): an inbox item, kept even with no app connected."""
         title, body = _split_inbox_content(content)
