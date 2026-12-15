@@ -67,7 +67,8 @@ final class TurnGroupingTests: XCTestCase {
     func testRunningTurnNotCollapsed() {
         // 진행 중인 턴(답변 중이거나 도는 도구가 있다)은 접지 않는다: 활동 줄 하나가 첫 도구·답 자리에 있고 답은 보인다.
         let runningTool = [user("u"), assistant("a1"), tool("t1", "running"), assistant("a2")]
-        XCTAssertEqual(shape(runningTool), ["u", "live{t1}", "a1", "a2"])
+        // 답변 중이 아니면 끝난 답 앞에 `running`으로 남은 도구는 멈춘 턴의 흔적이다: 열어 두지 않는다(요약 줄이 `중단`).
+        XCTAssertEqual(shape(runningTool), ["u", "a1", "t1", "a2"])
         XCTAssertEqual(shape(runningTool, answering: true), ["u", "live{t1}", "a1", "a2"])
         let toolDone = [user("u"), assistant("a1"), tool("t1")]
         XCTAssertEqual(shape(toolDone, answering: true), ["u", "live{t1}", "a1"])
@@ -103,6 +104,16 @@ final class TurnGroupingTests: XCTestCase {
         XCTAssertEqual(shape(stale), ["u", "t1", "a", "u2", "b"])
     }
 
+    func testEmptyThinkingLineOnlyWhileTheServerIsWorking() {
+        // 질문이 넘어가 답변 중이어도, 입력 중 틱·열린 턴이 없으면(에이전트가 응답하지 않음) 빈 `생각 중` 줄은 없다.
+        XCTAssertEqual(shape([user("u")], answering: true), ["u"])
+        XCTAssertEqual(TurnGrouping.items(messages: [user("u")], answering: true, waiting: true).map(\.id), ["u", "activity:u"])
+        // 처리 중이어도 답변 중이 아니면(턴 끝) 없다.
+        XCTAssertEqual(TurnGrouping.items(messages: [user("u")], answering: false, waiting: true).map(\.id), ["u"])
+        // 도구가 있으면 처리 중 표시와 상관없이 답변 중인 동안 한 줄이다.
+        XCTAssertEqual(shape([user("u"), tool("t1")], answering: true), ["u", "live{t1}"])
+    }
+
     func testInterimAnswerKeepsOneLiveLine() {
         // 중간 답 뒤에 도구가 시작돼도 활동 줄은 하나, 같은 자리다(접었다 펼치지 않는다).
         let interim = [user("u"), tool("t1"), assistant("a1"), tool("t2", "running")]
@@ -124,8 +135,8 @@ final class TurnGroupingTests: XCTestCase {
         var list = [user("u")]
         var steps: [(items: [ChatListItem], collapses: Bool?)] = []
         func step(answering: Bool = true) {
-            steps.append((TurnGrouping.items(messages: list, answering: answering),
-                          TurnGrouping.lastTurn(messages: list, answering: answering)?.collapses))
+            steps.append((TurnGrouping.items(messages: list, answering: answering, waiting: answering),
+                          TurnGrouping.lastTurn(messages: list, answering: answering, waiting: answering)?.collapses))
         }
         step()                                                   // 보냄 → `생각 중`
         list.append(tool("t1", "running")); step()               // 도구 시작
@@ -142,6 +153,7 @@ final class TurnGroupingTests: XCTestCase {
         for (n, s) in open.enumerated() {
             let lines = s.items.filter { if case .tools = $0 { true } else { false } }
             XCTAssertEqual(lines.map(\.id), ["activity:u"], "단계 \(n): 활동 줄은 같은 칸 하나")
+            if case let .tools(r) = lines.first { XCTAssertEqual(r.id, "u", "단계 \(n): 펼침 키도 그대로") }
             XCTAssertFalse(s.items.contains { if case .activity = $0 { true } else { false } }, "단계 \(n): 진행 중에는 접지 않는다")
             XCTAssertEqual(s.collapses, false, "단계 \(n)")
             if case let .tools(r) = lines.first { XCTAssertTrue(r.live) }
@@ -217,7 +229,13 @@ final class TurnGroupingTests: XCTestCase {
         let done = [user("u"), tool("t1"), assistant("a"), tool("t2")]
         XCTAssertEqual(shape(done), ["u", "[t1,t2]", "a/hide"])
         // 최종 답변 앞의 도구가 아직 돌면 접지 않는다.
-        XCTAssertEqual(shape([user("u"), tool("t1", "running"), assistant("a")]), ["u", "live{t1}", "a"])
+        XCTAssertEqual(shape([user("u"), tool("t1", "running"), assistant("a")]), ["u", "t1", "a"])
+        // 끝난 답 앞에 남은 도는 도구는 끝난 턴에서 `중단`으로 센다(도는 중 알약이 아니다).
+        let stuck = ToolActivity.items(TurnGrouping.items(messages: [user("u"), tool("t1", "running"), assistant("a")],
+                                                          answering: false), active: false)
+        guard case let .tools(run) = stuck[1] else { return XCTFail("도구 줄이 없다") }
+        XCTAssertFalse(run.live)
+        XCTAssertEqual(ToolActivity.summaryText(run), "도구 1개 · 중단 1")
         // 질문이 없는 잘린 턴은 활동 줄 없이 펼친 그대로.
         XCTAssertEqual(shape([tool("t0", "running"), assistant("a0")]), ["t0", "a0"])
     }

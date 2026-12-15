@@ -296,7 +296,7 @@ final class ToolActivityTests: XCTestCase {
         let liveRows = ChatRowModel.rows(items: live, typing: true)
         XCTAssertEqual(liveRows.map(\.id), ["u", "activity:u", "a1"], "중간 답 아래 생각 중 칸을 따로 붙이지 않는다")
         // 첫 도구 전에도 같은 칸이 `생각 중`이다(입력 중 칸이 아니다).
-        let start = ToolActivity.items(TurnGrouping.items(messages: [open[0]], answering: true), active: true)
+        let start = ToolActivity.items(TurnGrouping.items(messages: [open[0]], answering: true, waiting: true), active: true)
         XCTAssertEqual(ChatRowModel.rows(items: start, typing: true).map(\.id), ["u", "activity:u"])
         if case let .tools(r) = start[1] {
             XCTAssertEqual(ToolActivity.livePhrase(r), ToolActivity.thinking)

@@ -75,7 +75,9 @@ enum TurnGrouping {
     /// 다만 진행 중인 마지막 턴(liveRun: 도구를 썼고 답변 중이거나 도는 도구가 있다)은 접지 않고 활동 줄 하나로 보인다:
     /// 도구 사이 중간 답마다 접혔다 펼쳐지지 않게, 접기는 턴이 끝날 때 한 번이다.
     /// live: 지켜본 마지막 턴의 접기 단계(LiveFold). 그 턴이 접히는 모양일 때만 쓴다.
-    static func items(messages: [ChatMessage], answering: Bool, live: LiveFold? = nil) -> [ChatListItem] {
+    /// waiting: 서버가 지금 이 턴을 처리 중이라고 알린다(입력 중 틱이 오고 있거나 열린 턴). 첫 도구 전 빈 `생각 중` 줄은
+    /// 이때만 보인다(답변 중이어도 에이전트가 응답하지 않으면 돌지 않게).
+    static func items(messages: [ChatMessage], answering: Bool, waiting: Bool = false, live: LiveFold? = nil) -> [ChatListItem] {
         let starts = turnStarts(messages, answering: answering)
         var result: [ChatListItem] = []
         result.reserveCapacity(messages.count)
@@ -83,7 +85,7 @@ enum TurnGrouping {
             let end = n + 1 < starts.count ? starts[n + 1] : messages.count
             let isLast = n == starts.count - 1
             let turn = messages[start..<end]
-            if isLast, let run = liveRun(turn, answering: answering) {
+            if isLast, let run = liveRun(turn, answering: answering, waiting: waiting) {
                 appendLive(turn, run: run, to: &result)
                 continue
             }
@@ -93,10 +95,10 @@ enum TurnGrouping {
         return result
     }
 
-    static func lastTurn(messages: [ChatMessage], answering: Bool) -> LastTurn? {
+    static func lastTurn(messages: [ChatMessage], answering: Bool, waiting: Bool = false) -> LastTurn? {
         guard let start = turnStarts(messages, answering: answering).last, start < messages.count else { return nil }
         let turn = messages[start...]
-        let collapses = liveRun(turn, answering: answering) == nil && fold(turn, isLast: true, answering: answering) != nil
+        let collapses = liveRun(turn, answering: answering, waiting: waiting) == nil && fold(turn, isLast: true, answering: answering) != nil
         return LastTurn(id: messages[start].id, collapses: collapses,
                         finalId: turn.last(where: { $0.role == .assistant })?.id)
     }
@@ -123,17 +125,23 @@ enum TurnGrouping {
     /// 진행 중인 마지막 턴의 활동 줄: 턴의 도구를 모두 모은 도는 중 알약 하나. 턴이 끝날 때까지(답변 중이 꺼지고 도는
     /// 도구도 없을 때까지) 같은 칸에 있고 글만 바뀐다(`생각 중` → `config.yaml 읽는 중` → `생각 중` …). 도구 사이에 중간
     /// 답이 오거나 답변 중 표시가 잠깐 꺼져도 접었다 펼쳤다 하지 않는다(깜빡임). 끝나면 같은 칸 id의 턴 묶음 줄이 된다.
-    /// 질문으로 시작하는 턴만: 도구가 있거나, 답변 중인데 아직 아무 답·도구도 없을 때(첫 `생각 중`). 도구 없이 답이 나오기
-    /// 시작한 턴은 nil(예전처럼 답이 보이고, 입력 중 칸도 붙지 않는다).
-    static func liveRun(_ turn: ArraySlice<ChatMessage>, answering: Bool) -> ToolRun? {
+    /// 질문으로 시작하는 턴만: 도구가 있거나, 서버가 처리 중(waiting)인데 아직 아무 답·도구도 없을 때(첫 `생각 중`).
+    /// 도구 없이 답이 나오기 시작한 턴은 nil(예전처럼 답이 보이고, 입력 중 칸도 붙지 않는다). 질문으로 시작하지 않는 턴(창
+    /// 위가 잘린 기록)도 nil이라 예전 접기 규칙(fold)을 그대로 따른다.
+    /// 답변 중이 아닐 때 `running`으로 남은 도구는 뒤에 끝난 답이 없을 때만(답 뒤에 막 시작된 도구) 턴을 열어 둔다. 끝난
+    /// 답 앞에 남은 도구는 멈춘·끊긴 턴의 흔적이라 열어 두지 않는다(펼친 모양에서 요약 줄이 `중단`으로 센다).
+    static func liveRun(_ turn: ArraySlice<ChatMessage>, answering: Bool, waiting: Bool = false) -> ToolRun? {
         guard let first = turn.first, first.role == .user else { return nil }
         let tools = turn.filter(joinsLive)
-        let open = answering || tools.contains(where: running)
+        let open = answering || turn.indices.contains { i in
+            running(turn[i]) && !turn[(i + 1)...].contains { $0.role == .assistant && $0.status != .streaming }
+        }
         guard open else { return nil }
         if tools.isEmpty {
-            guard answering, !turn.contains(where: { $0.role == .assistant || $0.role == .tool }) else { return nil }
+            guard answering, waiting, !turn.contains(where: { $0.role == .assistant || $0.role == .tool }) else { return nil }
         }
-        return ToolRun(id: tools.first?.id ?? first.id, messages: tools, live: true, turnId: first.id)
+        // id는 질문 id: 첫 도구가 와도 바뀌지 않는다(펼침 키 ChatRowMemory.runKey가 그대로).
+        return ToolRun(id: first.id, messages: tools, live: true, turnId: first.id)
     }
 
     /// 진행 중인 턴: 활동 줄을 첫 도구·답 자리(없으면 질문 바로 아래)에 두고, 도구는 그 줄에 모으고, 답(중간 답 포함)과

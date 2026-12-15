@@ -76,7 +76,7 @@ struct ToolRunView: View {
             Button(action: toggle) { header }
                 .buttonStyle(.plain)
                 .accessibilityLabel(ToolActivity.accessibilityLabel(run))
-                .accessibilityHint(ToolActivity.accessibilityHint(expanded: expanded))
+                .accessibilityHint(run.messages.isEmpty ? "" : ToolActivity.accessibilityHint(expanded: expanded))
                 .accessibilityIdentifier(run.live ? "tool.activity" : "tool.summary")
             if expanded && !run.messages.isEmpty { ToolRunList(run: run, highlightedId: highlightedId) }
         }

@@ -1348,6 +1348,7 @@ final class ChatStoreTests: XCTestCase {
     func testInterimAnswerKeepsTheTurnOpenUntilTypingStops() async {
         api.conversationsList = [conv("c_1")]
         await store.refresh()
+        store.sleep = { _ in try await Task.sleep(for: .seconds(3600)) }  // 이 테스트 동안 시간 초과는 없다
         var sent = msg("m_0", role: .user, at: serverStamp(-5))
         sent.dispatchState = "delivered"
         store.apply(.messageCreated(sent))
@@ -1368,18 +1369,53 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertFalse(store.hasAnswering)
     }
 
-    /// 끝 이벤트가 없는 예전 플러그인: 끝난 답 뒤 다음 틱이 잠깐(openTurnGrace) 안 오면 턴을 닫는다. 멈춤 줄은 바로 닫는다.
-    func testOpenTurnClosesShortlyAfterAFinalAnswerWithoutTicks() async throws {
+    /// 끝 이벤트가 없는 예전 플러그인: 마지막 틱 뒤 typingTimeout이 지나면 턴을 닫는다(최종 답이 와도 줄이지 않는다:
+    /// 늦거나 몰려 오는 이벤트에 다시 깜빡이지 않게). 시계 대신 store.sleep을 바꿔 넣는다. 멈춤 줄은 바로 닫는다.
+    func testOpenTurnClosesOnlyAfterTypingTimeoutWithoutTicks() async {
         api.conversationsList = [conv("c_1"), conv("c_2")]
         await store.refresh()
+        let waited = DurationLog()
+        store.sleep = { duration in
+            await waited.add(duration)
+            try await Task.sleep(for: .seconds(3600))  // 시간이 흐르지 않는다(다음 타이머가 취소한다)
+        }
         store.apply(.typing(chatId: "c_1"))
         store.apply(.messageCreated(msg("m_a", role: .assistant, status: .final, at: serverStamp(-1))))
-        XCTAssertTrue(store.isAnswering("c_1"))
-        try await Task.sleep(for: ChatStore.openTurnGrace + .milliseconds(400))
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertTrue(store.isAnswering("c_1"), "최종 답만으로는 닫지 않는다")
+        XCTAssertTrue(store.isTurnOpen("c_1"))
+        let durations = await waited.all
+        XCTAssertFalse(durations.isEmpty)
+        XCTAssertTrue(durations.allSatisfy { $0 == ChatStore.typingTimeout }, "타이머는 늘 typingTimeout: \(durations)")
+        // 마지막 틱 뒤 시간이 다 됐다: 새 타이머가 바로 끝난다.
+        store.sleep = { _ in }
+        store.apply(.typing(chatId: "c_1"))
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertFalse(store.isTurnOpen("c_1"))
         XCTAssertFalse(store.isAnswering("c_1"))
+        store.sleep = { _ in try await Task.sleep(for: .seconds(3600)) }
         store.apply(.typing(chatId: "c_2"))
         store.apply(.messageCreated(msg("m_s", chat: "c_2", role: .system, content: "답변 중단됨", at: serverStamp(0))))
         XCTAssertFalse(store.isAnswering("c_2"))
+    }
+
+    /// 코어는 턴 중간에도 typing.stopped를 한 번 보낸다(실서버: 질문 직후). 답이 아직 없으면 턴은 열어 둔다.
+    func testTypingStoppedBeforeAnyAnswerKeepsTheTurnOpen() async {
+        api.conversationsList = [conv("c_1")]
+        await store.refresh()
+        store.sleep = { _ in try await Task.sleep(for: .seconds(3600)) }
+        var sent = msg("m_0", role: .user, at: serverStamp(-2))
+        sent.dispatchState = "delivered"
+        store.apply(.messageCreated(sent))
+        store.apply(.typing(chatId: "c_1"))
+        store.apply(.typingStopped(chatId: "c_1"))
+        XCTAssertFalse(store.typingChatIds.contains("c_1"), "입력 중 표시는 내린다")
+        XCTAssertTrue(store.isTurnOpen("c_1"), "답이 없으니 턴은 열린 채")
+        store.apply(.typing(chatId: "c_1"))
+        store.apply(.messageCreated(msg("m_a", role: .assistant, status: .final, at: serverStamp(-1))))
+        store.apply(.typingStopped(chatId: "c_1"))
+        XCTAssertFalse(store.isTurnOpen("c_1"), "답 뒤의 끝 이벤트는 턴을 닫는다")
+        XCTAssertFalse(store.isAnswering("c_1"))
     }
 
     func testTypingStoppedDecodesAndUnknownEventsIgnored() {
@@ -2714,4 +2750,10 @@ final class ChatStoreWindowTests: XCTestCase {
         XCTAssertFalse(store.hasNewer("c_1"))
         XCTAssertEqual(ids, serverIds(150..<200) + [messageId])
     }
+}
+
+/// 타이머가 기다린 시간들(테스트의 sleep 대역이 적는다).
+actor DurationLog {
+    private(set) var all: [Duration] = []
+    func add(_ d: Duration) { all.append(d) }
 }
