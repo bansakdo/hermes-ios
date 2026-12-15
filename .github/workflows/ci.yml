@@ -37,16 +37,25 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: hermes-agent/pyproject.toml
 
+      # setup-uv publishes no floating major tag, so pin the v10.4.2 commit.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: hermes-agent/uv.lock
+
+      # The core's uv.lock carries overrides (e.g. Pillow) that plain pip cannot resolve.
       - name: Install Hermes core dependencies
-        run: python -m pip install ./hermes-agent
+        working-directory: hermes-agent
+        run: uv sync --frozen --no-dev --python "$(command -v python3)"
 
       - name: Run plugin tests
         env:
           HERMES_SRC: ${{ github.workspace }}/hermes-agent
-        run: HPY="$(command -v python3)" scripts/test-plugin.sh
+          HPY: ${{ github.workspace }}/hermes-agent/.venv/bin/python
+        run: |
+          "$HPY" --version
+          scripts/test-plugin.sh
 
   ios:
     name: iOS unit tests
