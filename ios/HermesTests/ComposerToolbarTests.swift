@@ -112,19 +112,31 @@ final class ComposerToolbarTests: XCTestCase {
     /// 둘 다 모자라면 더 넓은 줄의 너비로 줄인다. 왼쪽 묶음(`+`·프로필 칩)은 자르지 않는다.
     func testNewChatModelChipTakesWidestRow() {
         // 너비 350, `+`·프로필 칩 150, 원 둘 88: 윗줄 칩 자리 196, 아랫줄 칩 자리 254.
-        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 100, trailing: 88, width: 350),
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 100, minimumChip: 150, trailing: 88, width: 350),
                        .oneRow(chipWidth: 100), "모두 들어가면 한 줄")
-        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 196, trailing: 88, width: 350),
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 196, minimumChip: 150, trailing: 88, width: 350),
                        .chipOnTop(chipWidth: 196), "프로필 칩 옆에 다 들어가면 윗줄")
-        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 240, trailing: 88, width: 350),
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 240, minimumChip: 150, trailing: 88, width: 350),
                        .chipBelow(chipWidth: 240), "윗줄에서 잘릴 이름은 원들 왼쪽(아랫줄)에서 다 보인다")
-        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 400, trailing: 88, width: 350),
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 400, minimumChip: 150, trailing: 88, width: 350),
                        .chipBelow(chipWidth: 254), "둘 다 모자라면 더 넓은 줄에서 줄인다")
-        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 400, trailing: 220, width: 350),
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 400, minimumChip: 150, trailing: 220, width: 350),
                        .chipOnTop(chipWidth: 196), "원이 많아 아랫줄이 좁으면 윗줄")
         // 넓은 화면(iPad)에서는 긴 이름도 한 줄에 그대로.
-        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 330, trailing: 88, width: 700),
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 150, chip: 330, minimumChip: 150, trailing: 88, width: 700),
                        .oneRow(chipWidth: 330))
+    }
+
+    /// 두 줄 어디에도 칩의 최소 너비(가장 줄인 너비)가 남지 않으면(좁은 화면·큰 글씨) 칩을 혼자 한 줄에 둔다:
+    /// 아랫줄에 두면 원들(받아쓰기·보내기)을 덮는다.
+    func testNewChatModelChipGetsOwnRowWhenNoRowFitsItsMinimum() {
+        // 너비 320, 왼쪽 묶음 200, 원 둘 120(큰 글씨): 윗줄 116, 아랫줄 192. 칩 최소 210.
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 200, chip: 400, minimumChip: 210, trailing: 120, width: 320),
+                       .chipAlone(chipWidth: 320), "어느 줄에도 최소 너비가 없으면 혼자 한 줄(줄 너비까지)")
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 200, chip: 250, minimumChip: 210, trailing: 120, width: 320),
+                       .chipAlone(chipWidth: 250), "혼자 한 줄에서는 본래 너비")
+        XCTAssertEqual(ComposerBarLayout.chipArrangement(leading: 200, chip: 400, minimumChip: 190, trailing: 120, width: 320),
+                       .chipBelow(chipWidth: 192), "최소 너비가 남는 줄이 있으면 그 줄에서 줄인다")
     }
 
     // MARK: - 모델 칩 한 줄

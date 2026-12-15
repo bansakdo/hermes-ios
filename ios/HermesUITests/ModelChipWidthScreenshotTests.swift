@@ -20,8 +20,10 @@ final class ModelChipWidthScreenshotTests: XCTestCase {
         continueAfterFailure = false
     }
 
-    private func launch() {
+    private func launch(largeText: Bool = false) {
         app = XCUIApplication()
+        // 접근성 큰 글씨 AX3: 칩이 두 줄 어디에도 안 들어가 혼자 한 줄로 가는지 본다.
+        if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"] }
         app.launchEnvironment["HERMES_UITEST_SERVER"] = server
         app.launchEnvironment["HERMES_UITEST_TOKEN"] = "fake-token"
         app.launch()
@@ -73,5 +75,28 @@ final class ModelChipWidthScreenshotTests: XCTestCase {
         row.tap()
         XCTAssertTrue(el("composer.input").waitForExistence(timeout: 10))
         shot("chip-existing")
+    }
+
+    /// 큰 글씨(AX3) 새 대화: 모델 칩이 원들(받아쓰기·통화·보내기)과 겹치지 않는다.
+    func test3LargeTextNewChat() {
+        launch(largeText: true)
+        tab("홈").tap()
+        let ask = app.buttons["home.ask"]
+        XCTAssertTrue(ask.waitForExistence(timeout: 15))
+        ask.tap()
+        let model = el("chat.newChatModelChip")
+        XCTAssertTrue(model.waitForExistence(timeout: 10))
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            // 세로 iPad는 목록이 입력창 위에 겹쳐 열린다: 오른쪽을 눌러 닫고 입력창을 다시 누른다.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.3)).tap()
+            el("composer.input").tap()
+        }
+        el("composer.input").typeText("안녕")
+        let send = app.buttons["composer.send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        shot("chip-large")
+        let mic = app.buttons["composer.mic"]
+        XCTAssertFalse(model.frame.intersects(mic.frame), "모델 칩 \(model.frame) · 받아쓰기 \(mic.frame)")
+        XCTAssertFalse(model.frame.intersects(send.frame), "모델 칩 \(model.frame) · 보내기 \(send.frame)")
     }
 }

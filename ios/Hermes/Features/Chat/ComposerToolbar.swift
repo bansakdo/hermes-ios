@@ -170,6 +170,8 @@ struct ComposerBarLayout: Layout {
         case chipOnTop(chipWidth: CGFloat)
         /// 윗줄: 왼쪽 묶음, 아랫줄: 칩 · 오른쪽 원들.
         case chipBelow(chipWidth: CGFloat)
+        /// 세 줄: 왼쪽 묶음, 칩 혼자, 오른쪽 원들(두 줄 어디에도 칩의 최소 너비가 남지 않을 때: 좁은 화면·큰 글씨).
+        case chipAlone(chipWidth: CGFloat)
     }
 
     /// 한 줄에 들어가는지(순수 판정).
@@ -189,13 +191,17 @@ struct ComposerBarLayout: Layout {
 
     /// 따로 놓는 칩의 배치(순수). 모두 본래 너비로 한 줄 → 칩을 왼쪽 묶음 옆(윗줄)에 본래 너비로 → 칩을 오른쪽 원들 왼쪽(아랫줄)에
     /// 본래 너비로 → 둘 다 모자라면 더 넓은 줄에 그 줄 너비만큼(칩이 모델 이름 가운데를 `…`로 줄인다). 왼쪽 묶음은 늘 제 너비다.
-    static func chipArrangement(leading: CGFloat, chip: CGFloat, trailing: CGFloat, width: CGFloat) -> ChipArrangement {
+    /// 더 넓은 줄도 칩의 최소 너비(minimumChip: 줄일 수 있는 데까지 줄인 너비)보다 좁으면 칩을 혼자 한 줄에 둔다(원들과 겹치지 않게).
+    static func chipArrangement(leading: CGFloat, chip: CGFloat, minimumChip: CGFloat, trailing: CGFloat,
+                                width: CGFloat) -> ChipArrangement {
         if fitsOneRow(leading: leading + chipGap + chip, trailing: trailing, width: width) { return .oneRow(chipWidth: chip) }
         let top = width - leading - chipGap
         let below = width - gap - trailing
         if chip <= top { return .chipOnTop(chipWidth: chip) }
         if chip <= below { return .chipBelow(chipWidth: chip) }
-        return top >= below ? .chipOnTop(chipWidth: max(0, top)) : .chipBelow(chipWidth: max(0, below))
+        let minimum = min(chip, minimumChip)
+        if max(top, below) < minimum { return .chipAlone(chipWidth: min(chip, max(0, width))) }
+        return top >= below ? .chipOnTop(chipWidth: top) : .chipBelow(chipWidth: below)
     }
 
     private func arrangement(_ subviews: Subviews, width: CGFloat) -> (Arrangement, CGSize, CGSize) {
@@ -217,6 +223,7 @@ struct ComposerBarLayout: Layout {
             case .oneRow: max(lead.height, chip.height, trail.height)
             case .chipOnTop: max(lead.height, chip.height) + trail.height
             case .chipBelow: lead.height + max(chip.height, trail.height)
+            case .chipAlone: lead.height + chip.height + trail.height
             }
         }
     }
@@ -226,10 +233,12 @@ struct ComposerBarLayout: Layout {
         let lead = natural.width <= width ? natural : subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil))
         let chip = subviews[1].sizeThatFits(.unspecified)
         let trail = subviews[2].sizeThatFits(.unspecified)
-        let arrangement = Self.chipArrangement(leading: lead.width, chip: chip.width, trailing: trail.width, width: width)
+        let minimumChip = subviews[1].sizeThatFits(ProposedViewSize(width: 0, height: nil)).width
+        let arrangement = Self.chipArrangement(leading: lead.width, chip: chip.width, minimumChip: minimumChip,
+                                               trailing: trail.width, width: width)
         let chipWidth: CGFloat
         switch arrangement {
-        case .oneRow(let w), .chipOnTop(let w), .chipBelow(let w): chipWidth = w
+        case .oneRow(let w), .chipOnTop(let w), .chipBelow(let w), .chipAlone(let w): chipWidth = w
         }
         let shown = chipWidth < chip.width ? subviews[1].sizeThatFits(ProposedViewSize(width: chipWidth, height: nil)) : chip
         return ChipPlan(arrangement: arrangement, lead: lead, chip: CGSize(width: min(shown.width, chipWidth), height: shown.height),
@@ -296,6 +305,10 @@ struct ComposerBarLayout: Layout {
             subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading, proposal: lead)
             subviews[1].place(at: CGPoint(x: bounds.minX, y: below), anchor: .leading, proposal: chip)
             subviews[2].place(at: CGPoint(x: bounds.maxX, y: below), anchor: .trailing, proposal: trail)
+        case .chipAlone:
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading, proposal: lead)
+            subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + plan.lead.height), anchor: .topLeading, proposal: chip)
+            subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.maxY), anchor: .bottomTrailing, proposal: trail)
         }
     }
 }
