@@ -59,6 +59,9 @@ Anyone with this token can talk to your Hermes. Do not commit it or paste it int
 
 ## Tests
 
+- CI (`.github/workflows/ci.yml`, GitHub-hosted runners) runs on pushes and pull requests to `dev` and `main`: the
+  plugin suite against Hermes core v1.0.0 on Linux, and the iOS unit tests (`HermesTests`) on the newest macOS image
+  with its newest stable Xcode, unsigned. UI tests stay local because they need a live plugin.
 - Unit tests: `cd ios && xcodebuild test -scheme Hermes -only-testing:HermesTests -skipPackagePluginValidation -destination 'platform=iOS Simulator,name=iPhone 17'`
 - End-to-end UI tests against a live plugin (the token is passed through the environment and never stored):
 

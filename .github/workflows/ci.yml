@@ -37,6 +37,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: hermes-agent/pyproject.toml
+
+      - name: Install Hermes core dependencies
+        run: python -m pip install ./hermes-agent
 
       - name: Run plugin tests
         env:
