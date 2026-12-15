@@ -629,7 +629,7 @@ final class TerminalConnectionTests: XCTestCase {
         settings.lastConnected = clock.addingTimeInterval(-13 * hours)
         settings.lastSessionRef = TmuxSessionRef(id: "$0", created: 1_796_000_000)
         let c = makeConnection(configure: staleTransport(sessions: "$0\thermes\t1\t1\t0\t1796000000\n",
-                                                         panes: "$0\t-zsh\n$0\tzsh\n"))
+                                                         panes: "$0\t-zsh\tidle\n$0\tzsh\tidle\n"))
         try await openTrusted(c)
         XCTAssertEqual(transports[0].ran.first, TmuxStaleSession.probe)
         // 확인은 세션을 열기 전에 한 번만, 같은 연결에서(화면 깜빡임·다시 접속 없음).
@@ -638,6 +638,7 @@ final class TerminalConnectionTests: XCTestCase {
         let command = try XCTUnwrap(transports[0].startedCommand ?? nil)
         XCTAssertTrue(command.contains(#"tmux kill-session -t '\''$0'\''"#))
         XCTAssertTrue(command.contains(#"tmux new-session -A -s '\''hermes'\''"#))
+        XCTAssertTrue(command.contains(#"tmux new-session -d -s '\''hermes-new-"#))   // 하나뿐인 세션이어도 서버 유지
         XCTAssertFalse(command.contains("attach-session"))   // 지운 세션의 ID로 붙지 않는다
         XCTAssertEqual(c.notice, "오래된 세션 정리 · 새 세션")
         XCTAssertEqual(settings.lastSession, "hermes")
@@ -647,7 +648,7 @@ final class TerminalConnectionTests: XCTestCase {
     func testStaleBusySessionIsKeptAndNewSessionOpens() async throws {
         settings.lastConnected = clock.addingTimeInterval(-30 * hours)
         let c = makeConnection(configure: staleTransport(sessions: "$0\thermes\t1\t1\t0\t1796000000\n",
-                                                         panes: "$0\tzsh\n$0\tsleep\n"))
+                                                         panes: "$0\tzsh\tidle\n$0\tsleep\tbusy\n"))
         try await openTrusted(c)
         let command = try XCTUnwrap(transports[0].startedCommand ?? nil)
         XCTAssertFalse(command.contains("kill-session"))

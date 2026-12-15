@@ -229,6 +229,7 @@ final class NIOSSHTransport: SSHTransport {
         self.channel = nil
         self.connecting = nil
         session = nil
+        isAuthenticated = false
         guard let group else { return }
         if let channel {
             Self.close(channel, thenShutDown: group)
