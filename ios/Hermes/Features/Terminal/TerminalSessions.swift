@@ -180,9 +180,18 @@ enum TmuxCommand {
     /// 터미널 연결: 세션에 붙고(없으면 만듦) 붙은 클라이언트 tty를 nonce와 함께 적는다(이어지는 명령은 그 클라이언트 문맥에서 돈다).
     /// `ref`가 있으면 그 세션(ID와 만든 시각이 맞을 때)에 먼저 붙는다. 맥에서 이름을 바꿨어도 같은 세션으로 이어지고,
     /// 없거나 서버가 다시 떠서 다른 세션이면 이름으로 붙는다(옛 이름의 빈 세션을 만들지 않게).
-    static func attach(session: String, ref: TmuxSessionRef? = nil, nonce: String) -> String {
+    /// `killing`이 있으면(12시간 넘게 쉰 뒤 정리, `TmuxStaleSession`) 그 세션을 먼저 끝내고 이름으로 붙는다.
+    /// 만든 시각을 알면 같은 세션일 때만 끝낸다(확인과 접속 사이에 서버가 다시 떠 ID가 겹친 경우를 거름).
+    static func attach(session: String, ref: TmuxSessionRef? = nil, killing: TmuxSession? = nil, nonce: String) -> String {
         let tag = " \\; set -gF \(clientOption) " + ShellQuote.single("\(safeNonce(nonce)) #{client_tty}")
         let byName = "tmux new-session -A -s \(ShellQuote.single(formatEscaped(session)))" + tag
+        if let killing, killing.id.count > 1, killing.id.hasPrefix("$"), killing.id.dropFirst().allSatisfy(\.isNumber) {
+            let id = ShellQuote.single(killing.id)
+            let kill = "tmux kill-session -t \(id); "
+            guard killing.created > 0 else { return login(kill + byName) }
+            let check = #"[ "$(tmux display -p -t \#(id) '#{session_created}' 2>/dev/null)" = \#(killing.created) ]"#
+            return login("\(check) && \(kill)\(byName)")
+        }
         guard let ref, ref.isValid else { return login(byName) }
         let id = ShellQuote.single(ref.id)
         let check = #"[ "$(tmux display -p -t \#(id) '#{session_created}' 2>/dev/null)" = \#(ref.created) ]"#
@@ -213,6 +222,93 @@ enum TmuxCommand {
     static func switchClient(to name: String, id: String? = nil, nonce: String) -> String {
         let check = #"v=$(tmux show -gqv \#(clientOption)); [ "${v%% *}" = \#(safeNonce(nonce)) ]"#
         return login(check + #" && tmux switch-client -c "${v#* }" -t "# + ShellQuote.single(target(name, id: id)))
+    }
+}
+
+/// 터미널에 12시간 넘게 들어오지 않았다가 들어올 때, 다시 붙을 마지막 세션만 본다.
+/// 모든 패널이 빈 셸이면 끝내고 새 세션을, 하나라도 명령이 돌고 있으면 그 세션은 두고(목록에 남음) 새 세션을 연다.
+/// 다른 세션은 건드리지 않는다. 확인은 세션을 열기 전 같은 SSH 연결의 exec 채널 한 번(`probe`)이고,
+/// 끝내기는 접속 명령 앞에 붙인다(`TmuxCommand.attach(killing:)`). 그래서 화면이 깜빡이거나 다시 접속하지 않는다.
+enum TmuxStaleSession {
+    static let threshold: TimeInterval = 12 * 60 * 60
+    /// 세션 목록과 패널 목록 사이의 줄. 세션 줄은 `$`로 시작하므로 섞이지 않는다.
+    static let panesMarker = "hermes-panes"
+    /// 빈 셸로 보는 `pane_current_command`(로그인 셸의 `-zsh`, 경로가 붙은 `/bin/sh`도 같음).
+    static let shells: Set<String> = ["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh"]
+
+    /// 마지막 연결 기록이 없거나(업데이트 직후) 미래(시계가 바뀜)면 오래되지 않은 것으로 본다(오늘처럼 붙음).
+    static func isStale(lastConnected: Date?, now: Date) -> Bool {
+        guard let lastConnected else { return false }
+        return now.timeIntervalSince(lastConnected) > threshold
+    }
+
+    static func isShell(_ command: String) -> Bool {
+        var name = Substring(command)
+        if let slash = name.lastIndex(of: "/") { name = name[name.index(after: slash)...] }
+        if name.hasPrefix("-") { name = name.dropFirst() }
+        return shells.contains(String(name))
+    }
+
+    /// 모든 패널이 빈 셸일 때만 비어 있다. 패널을 하나도 못 읽었으면 지우지 않는다(false).
+    static func isIdle(_ paneCommands: [String]) -> Bool {
+        !paneCommands.isEmpty && paneCommands.allSatisfy(isShell)
+    }
+
+    /// 세션 목록, 구분 줄, 모든 패널의 `세션ID<탭>명령`. 서버가 없으면 첫 명령에서 멈춘다(`no server running`).
+    static var probe: String {
+        TmuxCommand.login("tmux list-sessions -F " + ShellQuote.single(TmuxSessionList.format)
+                          + " && echo \(panesMarker) && tmux list-panes -a -F "
+                          + ShellQuote.single("#{session_id}\t#{pane_current_command}"))
+    }
+
+    enum Plan: Equatable {
+        /// 정리할 것이 없거나 확인하지 못했다. 오늘처럼 마지막 세션에 붙는다.
+        case reattach
+        /// 마지막 세션이 비어 있다. 끝내고 `fresh`를 새로 연다.
+        case replace(old: TmuxSession, fresh: String)
+        /// 마지막 세션에서 명령이 돌고 있다. 그대로 두고 `fresh`를 새로 연다.
+        case keep(busy: TmuxSession, fresh: String)
+
+        var fresh: String? {
+            switch self {
+            case .reattach: nil
+            case .replace(_, let fresh), .keep(_, let fresh): fresh
+            }
+        }
+
+        /// 다시 연결 알약 자리에 잠깐 보일 문구(명사형).
+        var notice: String? {
+            switch self {
+            case .reattach: nil
+            case .replace: "오래된 세션 정리 · 새 세션"
+            case .keep: "실행 중인 세션 유지 · 새 세션"
+            }
+        }
+    }
+
+    /// `probe` 결과로 마지막 세션(`name`, 아는 경우 `ref`)을 어떻게 할지 정한다.
+    /// 서버 없음·마지막 세션 없음·패널 목록 실패·알 수 없는 출력은 `.reattach`(아무것도 끝내지 않음).
+    static func plan(_ result: SSHExecResult, name: String, ref: TmuxSessionRef?) -> Plan {
+        guard result.succeeded else { return .reattach }
+        let lines = result.stdout.components(separatedBy: "\n").map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
+        guard let split = lines.firstIndex(of: panesMarker) else { return .reattach }
+        let listed = SSHExecResult(stdout: lines[..<split].joined(separator: "\n"), stderr: "", exitStatus: 0)
+        guard case .success(let sessions) = TmuxSessionList.parse(listed),
+              let last = TmuxSessionList.resolveCurrent(name: name, id: ref?.id, created: ref?.created, in: sessions)
+        else { return .reattach }
+        let commands = lines[(split + 1)...].compactMap { line -> String? in
+            guard let tab = line.firstIndex(of: "\t"), line[..<tab] == last.id else { return nil }
+            return String(line[line.index(after: tab)...])
+        }
+        if isIdle(commands) {
+            return .replace(old: last, fresh: freshName(existing: sessions.filter { $0.id != last.id }.map(\.name)))
+        }
+        return .keep(busy: last, fresh: freshName(existing: sessions.map(\.name)))
+    }
+
+    /// 기본 이름(`hermes`)이 비어 있으면 그것, 아니면 시트의 새 세션과 같은 `session-N`.
+    static func freshName(existing: [String]) -> String {
+        existing.contains(TmuxSessionName.fallback) ? TmuxSessionName.defaultNewName(existing: existing) : TmuxSessionName.fallback
     }
 }
 

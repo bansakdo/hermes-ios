@@ -25,6 +25,7 @@ final class TerminalSettings {
         static let tmux = "terminal.useTmux", font = "terminal.fontSize", commands = "terminal.commands"
         static let lastSession = "terminal.lastSession"
         static let lastSessionID = "terminal.lastSessionID", lastSessionCreated = "terminal.lastSessionCreated"
+        static let lastConnected = "terminal.lastConnected"
     }
 
     /// 기본 호스트는 지금 저장된 서버 연결 주소를 따른다(서버 주소를 바꾸면 함께 바뀐다).
@@ -59,6 +60,9 @@ final class TerminalSettings {
             defaults.set(lastSessionRef?.created, forKey: Key.lastSessionCreated)
         }
     }
+    /// 터미널이 마지막으로 연결돼 있던 시각(연결될 때와 연결을 닫을 때 적음). 12시간 넘게 지나면 들어올 때
+    /// 마지막 세션을 정리한다(`TmuxStaleSession`). 없으면 오래되지 않은 것으로 본다.
+    var lastConnected: Date? { didSet { defaults.set(lastConnected, forKey: Key.lastConnected) } }
     var fontSize: Int {
         didSet {
             let clamped = min(max(fontSize, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
@@ -90,6 +94,7 @@ final class TerminalSettings {
         let ref = TmuxSessionRef(id: defaults.string(forKey: Key.lastSessionID) ?? "",
                                  created: defaults.object(forKey: Key.lastSessionCreated) as? Int ?? 0)
         lastSessionRef = ref.isValid ? ref : nil
+        lastConnected = defaults.object(forKey: Key.lastConnected) as? Date
         let size = defaults.object(forKey: Key.font) as? Int ?? 13
         fontSize = min(max(size, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound)
         commands = defaults.data(forKey: Key.commands).flatMap { try? JSONDecoder().decode([QuickCommand].self, from: $0) }

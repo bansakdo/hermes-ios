@@ -22,7 +22,7 @@ protocol SSHTransport: AnyObject {
     func write(_ bytes: [UInt8])
     func resize(cols: Int, rows: Int)
     /// 같은 연결(같은 인증·같은 지문 확인을 거친 연결)에 PTY 없는 exec 채널을 하나 더 열어 `command`를 돌리고 결과를 모은다.
-    /// 터미널 세션은 그대로 둔다. 접속(`connect`) 전이거나 닫혔으면 `.closed`.
+    /// 터미널 세션은 그대로 둔다(세션을 열기 전에도 쓸 수 있다). 접속(`connect`) 전이거나 닫혔으면 `.closed`.
     func run(_ command: String, timeout: Duration) async throws -> SSHExecResult
     func close()
 }
@@ -70,6 +70,8 @@ final class NIOSSHTransport: SSHTransport {
     private var connecting: EventLoopFuture<Channel>?
     private var channel: Channel?
     private var session: Channel?
+    /// 공개키 인증까지 끝났다. 그 뒤에만 exec 채널(`run`)을 연다(세션을 열기 전에도).
+    private var isAuthenticated = false
     /// `close()` 뒤에는 이벤트 루프에 일을 넣지 않는다(종료 중인 루프에 넣으면 NIO가 경고·충돌).
     private var closed = false
 
@@ -143,6 +145,7 @@ final class NIOSSHTransport: SSHTransport {
         }
         try await authenticated.get()
         guard !closed else { throw SSHTransportError.closed }
+        isAuthenticated = true
     }
 
     func startSession(cols: Int, rows: Int, command: String?) async throws {
@@ -190,7 +193,7 @@ final class NIOSSHTransport: SSHTransport {
 
     func run(_ command: String, timeout: Duration) async throws -> SSHExecResult {
         // 인증이 끝난 연결(`connect`가 돌아온 뒤)에서만 연다. 새 연결을 만들지 않으므로 지문 확인을 건너뛸 길이 없다.
-        guard !closed, let channel, session != nil else { throw SSHTransportError.closed }
+        guard !closed, let channel, isAuthenticated else { throw SSHTransportError.closed }
         let opened = channel.eventLoop.makePromise(of: Channel.self)
         let finished = channel.eventLoop.makePromise(of: SSHExecResult.self)
         let nanos = Int64(timeout.components.seconds) * 1_000_000_000 + timeout.components.attoseconds / 1_000_000_000

@@ -312,4 +312,102 @@ final class TerminalSessionsTests: XCTestCase {
         defaults.set("   ", forKey: "terminal.lastSession")
         XCTAssertEqual(TerminalSettings(defaults: defaults, serverURL: url).lastSession, "hermes")
     }
+
+    // MARK: - 12시간 넘게 쉰 뒤 들어올 때 마지막 세션 정리
+
+    func testStaleOnlyAfterTwelveHours() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertFalse(TmuxStaleSession.isStale(lastConnected: nil, now: now))   // 기록 없음(업데이트 직후)은 오늘처럼
+        XCTAssertFalse(TmuxStaleSession.isStale(lastConnected: now.addingTimeInterval(-12 * 3600), now: now))
+        XCTAssertTrue(TmuxStaleSession.isStale(lastConnected: now.addingTimeInterval(-12 * 3600 - 1), now: now))
+        XCTAssertFalse(TmuxStaleSession.isStale(lastConnected: now.addingTimeInterval(3600), now: now))  // 시계가 뒤로 감
+    }
+
+    func testIdleMeansEveryPaneIsAShell() {
+        XCTAssertTrue(TmuxStaleSession.isIdle(["zsh"]))
+        XCTAssertTrue(TmuxStaleSession.isIdle(["-zsh", "bash", "/bin/sh", "fish", "dash", "tcsh", "ksh", "-csh"]))
+        XCTAssertFalse(TmuxStaleSession.isIdle(["zsh", "vim"]))
+        XCTAssertFalse(TmuxStaleSession.isIdle(["sleep"]))
+        XCTAssertFalse(TmuxStaleSession.isIdle(["zsh", ""]))   // 알 수 없는 패널은 실행 중으로 본다
+        XCTAssertFalse(TmuxStaleSession.isIdle([]))            // 패널을 못 읽었으면 지우지 않는다
+    }
+
+    func testProbeListsSessionsThenPanes() throws {
+        let inner = try XCTUnwrap(ShellWords.split(TmuxStaleSession.probe)?.last)
+        XCTAssertEqual(inner, "tmux list-sessions -F '\(TmuxSessionList.format)' && echo \(TmuxStaleSession.panesMarker) && "
+                       + "tmux list-panes -a -F '#{session_id}\t#{pane_current_command}'")
+        XCTAssertTrue(TmuxStaleSession.probe.hasPrefix("zsh -lc '"))
+    }
+
+    private func probe(_ sessions: String, panes: String, status: Int = 0) -> SSHExecResult {
+        SSHExecResult(stdout: sessions + TmuxStaleSession.panesMarker + "\n" + panes, stderr: "", exitStatus: status)
+    }
+
+    func testPlanKillsIdleLastSessionAndReusesDefaultName() {
+        let r = probe("$0\thermes\t2\t1\t0\t1796000000\n$1\twork\t1\t1\t0\t1796000001\n",
+                      panes: "$0\tzsh\n$0\t-zsh\n$1\tvim\n")
+        guard case .replace(let old, let fresh) = TmuxStaleSession.plan(r, name: "hermes", ref: nil) else {
+            return XCTFail("idle session should be replaced")
+        }
+        XCTAssertEqual(old.id, "$0")
+        XCTAssertEqual(fresh, "hermes")
+    }
+
+    func testPlanKeepsBusyLastSessionAndOpensNextName() {
+        let r = probe("$0\thermes\t1\t1\t0\t1796000000\n$1\tsession-2\t1\t1\t0\t1796000001\n",
+                      panes: "$0\tzsh\n$0\tsleep\n$1\tzsh\n")
+        XCTAssertEqual(TmuxStaleSession.plan(r, name: "hermes", ref: nil),
+                       .keep(busy: TmuxSession(id: "$0", name: "hermes", windows: 1, activity: Date(timeIntervalSince1970: 1),
+                                               attached: 0, created: 1_796_000_000), fresh: "session-3"))
+    }
+
+    func testPlanFindsLastSessionByRefAndOtherNames() {
+        // 지난번 `hermes`를 맥에서 `main`으로 바꿨다. 정리 대상은 ID로 찾고, 새 세션은 비어 있는 `hermes`.
+        let r = probe("$3\tmain\t1\t1\t0\t1796000000\n", panes: "$3\tbash\n")
+        guard case .replace(let old, let fresh) = TmuxStaleSession.plan(r, name: "hermes",
+                                                                        ref: TmuxSessionRef(id: "$3", created: 1_796_000_000)) else {
+            return XCTFail("idle session should be replaced")
+        }
+        XCTAssertEqual(old.name, "main")
+        XCTAssertEqual(fresh, "hermes")
+        // 바쁜 `work`를 두고 새로 열 때 `hermes`가 비어 있으면 `hermes`.
+        let busy = probe("$1\twork\t1\t1\t0\t1796000001\n", panes: "$1\tnode\n")
+        XCTAssertEqual(TmuxStaleSession.plan(busy, name: "work", ref: nil).fresh, "hermes")
+    }
+
+    func testPlanLeavesThingsAloneWhenNothingToClean() {
+        // 서버 없음·마지막 세션 없음·패널을 못 읽음·이상한 출력이면 오늘처럼 이름으로 붙는다.
+        let noServer = SSHExecResult(stdout: "", stderr: "no server running on /tmp/tmux-501/default\n", exitStatus: 1)
+        XCTAssertEqual(TmuxStaleSession.plan(noServer, name: "hermes", ref: nil), .reattach)
+        let missing = probe("$1\twork\t1\t1\t0\t1796000001\n", panes: "$1\tzsh\n")
+        XCTAssertEqual(TmuxStaleSession.plan(missing, name: "hermes", ref: nil), .reattach)
+        let panesFailed = probe("$0\thermes\t1\t1\t0\t1796000000\n", panes: "", status: 1)
+        XCTAssertEqual(TmuxStaleSession.plan(panesFailed, name: "hermes", ref: nil), .reattach)
+        XCTAssertEqual(TmuxStaleSession.plan(SSHExecResult(stdout: "", stderr: "", exitStatus: 0), name: "hermes", ref: nil),
+                       .reattach)
+        XCTAssertEqual(TmuxStaleSession.plan(SSHExecResult(stdout: "", stderr: "boom", exitStatus: 1), name: "hermes", ref: nil),
+                       .reattach)
+    }
+
+    func testPlanNotices() {
+        let s = TmuxSession(id: "$0", name: "hermes", windows: 1, activity: Date(), attached: 0)
+        XCTAssertNil(TmuxStaleSession.Plan.reattach.notice)
+        XCTAssertEqual(TmuxStaleSession.Plan.replace(old: s, fresh: "hermes").notice, "오래된 세션 정리 · 새 세션")
+        XCTAssertEqual(TmuxStaleSession.Plan.keep(busy: s, fresh: "session-2").notice, "실행 중인 세션 유지 · 새 세션")
+    }
+
+    func testAttachCanKillTheIdleSessionFirst() throws {
+        let old = TmuxSession(id: "$3", name: "hermes", windows: 1, activity: Date(), attached: 0, created: 1_796_000_000)
+        let outer = try XCTUnwrap(ShellWords.split(TmuxCommand.attach(session: "hermes", killing: old, nonce: "n1")))
+        XCTAssertEqual(outer.count, 3)
+        XCTAssertEqual(outer[2], #"[ "$(tmux display -p -t '$3' '#{session_created}' 2>/dev/null)" = 1796000000 ] "#
+                       + #"&& tmux kill-session -t '$3'; "#
+                       + #"tmux new-session -A -s 'hermes' \; set -gF @hermes-app-client 'n1 #{client_tty}'"#)
+        // 만든 시각을 모르면 ID로만 끝낸다. 형식이 틀린 ID면 끝내지 않는다.
+        let noCreated = TmuxSession(id: "$3", name: "hermes", windows: 1, activity: Date(), attached: 0)
+        XCTAssertTrue(TmuxCommand.attach(session: "x", killing: noCreated, nonce: "n1")
+            .hasPrefix(#"zsh -lc 'tmux kill-session -t '\''$3'\''; tmux new-session"#))
+        let bad = TmuxSession(id: "$3; id", name: "hermes", windows: 1, activity: Date(), attached: 0)
+        XCTAssertEqual(TmuxCommand.attach(session: "x", killing: bad, nonce: "n1"), TmuxCommand.attach(session: "x", nonce: "n1"))
+    }
 }
