@@ -96,24 +96,31 @@ jobs:
       - name: Pick a simulator
         id: sim
         run: |
+          # Newest standard iOS runtime (skip device-specific ones such as iOS-27-2-iPhone19-4),
+          # preferring a plain "iPhone NN" model.
           udid="$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devs = json.load(sys.stdin)["devices"]
+          import json, re, sys
           best = None
-          for runtime, items in devs.items():
-              if "iOS" not in runtime:
+          for runtime, items in json.load(sys.stdin)["devices"].items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)$", runtime)
+              if not m:
                   continue
-              ver = tuple(int(p) for p in runtime.rsplit("iOS-", 1)[-1].split("-") if p.isdigit())
               for d in items:
-                  if d["name"].startswith("iPhone") and (best is None or ver > best[0]):
-                      best = (ver, d["udid"], d["name"])
+                  if not d["name"].startswith("iPhone"):
+                      continue
+                  plain = re.fullmatch(r"iPhone \d+", d["name"]) is not None
+                  key = (int(m[1]), int(m[2]), plain, d["name"])
+                  if best is None or key > best[0]:
+                      best = (key, d["udid"])
           if best is None:
               sys.exit("no iPhone simulator")
           print(best[1])
-          print(best[2], best[0], file=sys.stderr)
+          print("simulator:", best[0], file=sys.stderr)
           ')"
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
 
+      # Signing stays on (ad-hoc, no team): Keychain calls in the simulator fail with
+      # errSecMissingEntitlement (-34018) when the test host is unsigned.
       - name: Run unit tests
         working-directory: ios
         run: |
@@ -125,7 +132,7 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -resultBundlePath "$RUNNER_TEMP/HermesTests.xcresult" \
             -skipPackagePluginValidation \
-            DEVELOPMENT_TEAM= CODE_SIGNING_ALLOWED=NO
+            DEVELOPMENT_TEAM= CODE_SIGN_IDENTITY=-
 
       - name: Upload test results
         if: failure()
