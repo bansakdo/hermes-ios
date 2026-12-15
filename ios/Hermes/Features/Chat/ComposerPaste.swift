@@ -22,11 +22,21 @@ enum ComposerPaste {
         case text
     }
 
-    /// 항목 하나의 할 일. 이미지 형식이 하나라도 있으면 이미지가 이긴다.
+    /// 안전 스위치: false로 바꾸면 이미지 붙여넣기 전체(글 칸 찾기·대리자·런타임 하위 클래스)를 끈다.
+    /// iOS 업데이트로 SwiftUI 글 칸 내부가 바뀌어 문제가 생기면 이 한 줄만 바꾼다(글 붙여넣기는 원래대로 남는다).
+    static let isImagePasteEnabled = true
+
+    /// 항목 하나의 할 일. 항목의 형식은 앞쪽이 원본(가장 풍부한 표현)이므로 앞에서부터 처음 판단이 서는 형식으로 정한다.
+    /// - 이미지가 먼저: 첨부(사진 앱·사파리 `이미지 복사`).
+    /// - 글(평문·RTF·HTML)이 먼저: 글(엑셀·Numbers·Word 복사는 글 뒤에 이미지 표현도 싣는다).
+    /// - 파일 URL이 먼저: 가리키는 파일을 보고 정한다.
+    /// 웹 주소(public.url)는 다른 표현에 딸린 부가 정보라 판단에 쓰지 않는다(그것만 있으면 글).
     static func action(for types: [String]) -> Action {
-        let utTypes = types.compactMap(UTType.init)
-        if utTypes.contains(where: { $0.conforms(to: .image) }) { return .image }
-        if utTypes.contains(where: { $0 == .fileURL }) { return .fileURL }
+        for type in types.compactMap(UTType.init) {
+            if type.conforms(to: .image) { return .image }
+            if type == .fileURL { return .fileURL }
+            if type.conforms(to: .text) { return .text }
+        }
         return .text
     }
 
@@ -35,6 +45,8 @@ enum ComposerPaste {
         case attach(Action)
         case text
         case reject
+        /// 자리가 없는데 파일 URL: 이미지 파일이면 버리고(안내), 아니면 글로 넣는다.
+        case fileWithoutRoom
     }
 
     /// 여러 항목의 결정. 첨부 후보(이미지·파일 URL)는 남은 자리(room)만큼 앞에서부터 받고 나머지는 버린다.
@@ -43,10 +55,15 @@ enum ComposerPaste {
         return items.map { types in
             let action = action(for: types)
             guard action != .text else { return .text }
-            guard left > 0 else { return .reject }
+            guard left > 0 else { return action == .fileURL ? .fileWithoutRoom : .reject }
             left -= 1
             return .attach(action)
         }
+    }
+
+    /// 자리가 없을 때 파일 URL 항목: 이미지 파일만 버린다.
+    static func rejectsWithoutRoom(_ url: URL?) -> Bool {
+        url.map(isImageFile) ?? false
     }
 
     /// 이미지로 읽을 형식: 항목이 가진 것 중 처음 나오는 이미지 형식.
@@ -122,9 +139,13 @@ extension View {
     func composerImagePaste(room: Int,
                             onPaste: @escaping ([(NSItemProvider, ComposerPaste.Action)]) -> Void,
                             onReject: @escaping (Int) -> Void) -> some View {
-        background(ComposerPasteHook(room: room, onPaste: onPaste, onReject: onReject)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true))
+        background {
+            if ComposerPaste.isImagePasteEnabled {
+                ComposerPasteHook(room: room, onPaste: onPaste, onReject: onReject)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 }
 
@@ -160,7 +181,11 @@ private struct ComposerPasteHook: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            guard window != nil, delegate?.isAttached == false else { return }
+            guard window != nil, let delegate else { return }
+            if delegate.isAttached {
+                delegate.reapplyIfReverted()  // 우리 하위 클래스가 풀렸으면(깨끗할 때만) 다시 씌운다
+                return
+            }
             // SwiftUI가 글 칸을 이 뷰와 같은 차례에 붙이므로 한 박자 뒤에 찾는다.
             DispatchQueue.main.async { [weak self] in self?.hook() }
         }
@@ -210,6 +235,11 @@ final class ComposerPasteDelegate: NSObject, UITextPasteDelegate {
 
     var isAttached: Bool { input?.window != nil }
 
+    func reapplyIfReverted() {
+        guard let input, !ImagePasteMenu.isEnabled(on: input) else { return }
+        ImagePasteMenu.enable(on: input)
+    }
+
     func attach(to input: UIView & UITextPasteConfigurationSupporting) {
         self.input = input
         if input.pasteDelegate !== self { inner = input.pasteDelegate }
@@ -238,6 +268,18 @@ final class ComposerPasteDelegate: NSObject, UITextPasteDelegate {
                 inner.textPasteConfigurationSupporting?(textPasteConfigurationSupporting, transform: item)
             } else {
                 item.setDefaultResult()
+            }
+            return
+        case .fileWithoutRoom:
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                DispatchQueue.main.async { [weak self] in
+                    if ComposerPaste.rejectsWithoutRoom(url) {
+                        item.setNoResult()
+                        self?.onReject(1)
+                    } else {
+                        item.setDefaultResult()
+                    }
+                }
             }
             return
         case .attach(.fileURL):
@@ -289,16 +331,46 @@ final class ComposerPasteDelegate: NSObject, UITextPasteDelegate {
 enum ImagePasteMenu {
     private static let prefix = "HermesImagePaste_"
 
-    static func enable(on view: UIView) {
-        guard let original = object_getClass(view) else { return }
+    /// 결과(테스트·로그용).
+    enum State: Equatable {
+        /// 이번에 덧씌움.
+        case enabled
+        /// 이미 우리 하위 클래스.
+        case alreadyEnabled
+        /// 다른 누군가(KVO 등)가 이미 isa를 바꿔 둠: 건드리지 않는다(이미지만 있을 때 메뉴가 안 보일 뿐 글 붙여넣기·이미지+글은 그대로).
+        case skippedForeignSubclass
+        /// 안전 스위치가 꺼짐.
+        case disabled
+    }
+
+    /// 뷰가 겉으로 알리는 클래스(-class). KVO·우리 하위 클래스는 원래 클래스를 알린다.
+    static func declaredClass(of object: AnyObject) -> AnyClass? {
+        let selector = NSSelectorFromString("class")
+        guard let isa = object_getClass(object), let imp = class_getMethodImplementation(isa, selector) else { return nil }
+        typealias ClassFn = @convention(c) (AnyObject, Selector) -> AnyClass
+        return unsafeBitCast(imp, to: ClassFn.self)(object, selector)
+    }
+
+    static func isEnabled(on view: UIView) -> Bool {
+        object_getClass(view).map { NSStringFromClass($0).hasPrefix(prefix) } ?? false
+    }
+
+    /// 덧씌운다. 실제 isa가 겉 클래스와 같을 때(아무도 바꾸지 않은 깨끗한 인스턴스)만 바꾼다. 여러 번 불러도 된다:
+    /// 우리 하위 클래스가 풀려 깨끗한 상태로 돌아왔으면 다시 씌우고, 남이 바꿔 두었으면 건드리지 않는다.
+    @discardableResult
+    static func enable(on view: UIView) -> State {
+        guard ComposerPaste.isImagePasteEnabled else { return .disabled }
+        guard let original = object_getClass(view) else { return .skippedForeignSubclass }
         let originalName = NSStringFromClass(original)
-        guard !originalName.hasPrefix(prefix) else { return }
+        if originalName.hasPrefix(prefix) { return .alreadyEnabled }
+        guard !originalName.hasPrefix("NSKVONotifying_"), let declared = declaredClass(of: view),
+              declared === original else { return .skippedForeignSubclass }
         let name = prefix + originalName
         let subclass: AnyClass
         if let existing = NSClassFromString(name) {
             subclass = existing
         } else {
-            guard let made = objc_allocateClassPair(original, name, 0) else { return }
+            guard let made = objc_allocateClassPair(original, name, 0) else { return .skippedForeignSubclass }
             addCanPerform(to: made, original: original)
             addPaste(to: made, original: original)
             addClass(to: made, original: original)
@@ -306,6 +378,7 @@ enum ImagePasteMenu {
             subclass = made
         }
         object_setClass(view, subclass)
+        return .enabled
     }
 
     /// 보드에 이미지가 있고 글은 없다(이 경우만 손댄다). 형식만 보므로 허용 알림이 뜨지 않는다.

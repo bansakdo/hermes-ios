@@ -1,5 +1,6 @@
 import UIKit
 import UniformTypeIdentifiers
+import ObjectiveC
 import XCTest
 @testable import Hermes
 
@@ -11,14 +12,28 @@ final class ComposerPasteTests: XCTestCase {
     private let url = UTType.url.identifier
     private let fileURL = UTType.fileURL.identifier
 
-    func testActionPicksImageOverTextInSameItem() {
+    func testActionPicksImageWhenItLeads() {
         XCTAssertEqual(ComposerPaste.action(for: [png]), .image)
         XCTAssertEqual(ComposerPaste.action(for: [heic]), .image, "HEIC도 이미지")
-        // 사파리 `이미지 복사`처럼 이미지와 URL·글이 한 항목에 있으면 이미지(Messages와 같다).
-        XCTAssertEqual(ComposerPaste.action(for: [url, text, jpeg]), .image)
+        // 이미지가 글보다 앞이면 이미지(사파리 `이미지 복사`, Messages와 같다). 앞의 웹 주소는 판단에 쓰지 않는다.
+        XCTAssertEqual(ComposerPaste.action(for: [url, jpeg, text]), .image)
         XCTAssertEqual(ComposerPaste.action(for: [fileURL]), .fileURL)
-        XCTAssertEqual(ComposerPaste.action(for: [fileURL, png]), .image, "파일 앱 사진 복사(형식 + URL)")
+        XCTAssertEqual(ComposerPaste.action(for: [png, fileURL]), .image, "파일 앱 사진 복사(형식 + URL)")
+        XCTAssertEqual(ComposerPaste.action(for: [fileURL, png]), .fileURL, "URL이 먼저면 가리키는 파일을 보고 정한다")
     }
+
+    func testActionDecidesByFirstRichType() {
+        let html = UTType.html.identifier, rtf = UTType.rtf.identifier, tiff = UTType.tiff.identifier
+        // 엑셀·Numbers·Word: 글 표현이 앞, 그림 표현이 뒤 → 글.
+        XCTAssertEqual(ComposerPaste.action(for: [html, rtf, text, png, tiff]), .text)
+        XCTAssertEqual(ComposerPaste.action(for: [rtf, pdfType, png]), .text)
+        // 사파리 `이미지 복사`: 이미지가 앞(웹 주소가 앞에 와도 주소는 판단에 쓰지 않는다) → 첨부.
+        XCTAssertEqual(ComposerPaste.action(for: [UTType.jpeg.identifier, url]), .image)
+        XCTAssertEqual(ComposerPaste.action(for: [url, UTType.jpeg.identifier]), .image)
+        XCTAssertEqual(ComposerPaste.action(for: [UTType.webP.identifier, url, text]), .image)
+    }
+
+    private var pdfType: String { UTType.pdf.identifier }
 
     func testActionKeepsTextPaste() {
         XCTAssertEqual(ComposerPaste.action(for: [text]), .text)
@@ -38,6 +53,10 @@ final class ComposerPasteTests: XCTestCase {
         XCTAssertEqual(ComposerPaste.plan([[png]], room: 0), [.reject], "자리가 없으면 버림")
         XCTAssertEqual(ComposerPaste.plan([[png]], room: -3), [.reject])
         XCTAssertEqual(ComposerPaste.plan([[text], [png]], room: 0), [.text, .reject], "글은 자리와 상관없이 들어간다")
+        XCTAssertEqual(ComposerPaste.plan([[fileURL]], room: 0), [.fileWithoutRoom], "파일 URL은 파일을 보고 정한다")
+        XCTAssertTrue(ComposerPaste.rejectsWithoutRoom(URL(fileURLWithPath: "/tmp/a.png")), "이미지 파일만 버림")
+        XCTAssertFalse(ComposerPaste.rejectsWithoutRoom(URL(fileURLWithPath: "/tmp/a.txt")), "다른 파일은 글로")
+        XCTAssertFalse(ComposerPaste.rejectsWithoutRoom(nil))
     }
 
     func testAcceptableTypesAddsImageOnce() {
@@ -86,5 +105,39 @@ final class ComposerPasteTests: XCTestCase {
         guard case .ignore = await ComposerPaste.load(provider, action: .fileURL) else { return XCTFail("이미지가 아닌 파일은 무시") }
         XCTAssertFalse(ComposerPaste.isImageFile(file))
         XCTAssertTrue(ComposerPaste.isImageFile(URL(fileURLWithPath: "/tmp/a.HEIC")))
+    }
+
+    // MARK: - 런타임 하위 클래스
+
+    func testEnableSwizzlesCleanViewAndKeepsDeclaredClass() {
+        let view = UITextView()
+        XCTAssertEqual(ImagePasteMenu.enable(on: view), .enabled)
+        XCTAssertTrue(ImagePasteMenu.isEnabled(on: view))
+        XCTAssertTrue(ImagePasteMenu.declaredClass(of: view) === UITextView.self, "겉 클래스는 그대로")
+        XCTAssertTrue(view.isKind(of: UITextView.self))
+        XCTAssertEqual(ImagePasteMenu.enable(on: view), .alreadyEnabled, "두 번 씌우지 않는다")
+    }
+
+    func testEnableSkipsKVOObservedView() {
+        let field = UITextField()
+        let observation = field.observe(\.text, options: []) { _, _ in }
+        defer { observation.invalidate() }
+        let before: AnyClass? = object_getClass(field)
+        XCTAssertTrue(NSStringFromClass(before!).hasPrefix("NSKVONotifying_"), "KVO가 isa를 바꿔 둠")
+        XCTAssertEqual(ImagePasteMenu.enable(on: field), .skippedForeignSubclass)
+        XCTAssertTrue(object_getClass(field) === before, "KVO 인스턴스는 건드리지 않는다")
+        XCTAssertFalse(ImagePasteMenu.isEnabled(on: field))
+    }
+
+    func testEnableReappliesAfterRevertOnlyWhenClean() {
+        let view = UITextView()
+        XCTAssertEqual(ImagePasteMenu.enable(on: view), .enabled)
+        object_setClass(view, UITextView.self)  // 누가 풀어 둠
+        XCTAssertFalse(ImagePasteMenu.isEnabled(on: view))
+        XCTAssertEqual(ImagePasteMenu.enable(on: view), .enabled, "깨끗하면 다시 씌운다")
+    }
+
+    func testSafetySwitchDefaultsOn() {
+        XCTAssertTrue(ComposerPaste.isImagePasteEnabled)
     }
 }

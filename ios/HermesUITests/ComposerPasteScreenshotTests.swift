@@ -86,9 +86,9 @@ final class ComposerPasteScreenshotTests: XCTestCase {
         expectation(for: typed, evaluatedWith: el("composer.input"))
         waitForExpectations(timeout: 5)
         XCTAssertFalse(el("composer.attachment.photo").exists, "글만 있으면 첨부 없음")
-        // 한 항목에 이미지와 글(URL)이 함께 있으면 이미지만 첨부(Messages와 같다). 글 칸은 그대로.
+        // 사파리 `이미지 복사`처럼 한 항목에 이미지와 웹 주소가 함께 있으면 이미지만 첨부(주소는 판단에 쓰지 않는다). 글 칸은 그대로.
         UIPasteboard.general.items = [[UTType.png.identifier: photo(.systemOrange),
-                                       UTType.utf8PlainText.identifier: "https://example.com/a.png"]]
+                                       UTType.url.identifier: URL(string: "https://example.com/a.png")!]]
         paste(into: input)
         XCTAssertTrue(el("composer.attachment.photo").waitForExistence(timeout: 10))
         let value = el("composer.input").value as? String ?? ""
