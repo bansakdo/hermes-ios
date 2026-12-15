@@ -148,6 +148,7 @@ final class TerminalConnection {
     @ObservationIgnored private let hostKeys: HostKeyStore
     @ObservationIgnored private let loadIdentity: () throws -> SSHIdentity
     @ObservationIgnored private let makeTransport: @MainActor () -> SSHTransport
+    @ObservationIgnored private let now: () -> Date
 
     @ObservationIgnored private var transport: SSHTransport?
     /// 진행 중인 접속 시도. 있는 동안 `reconnect()`는 합쳐진다.
@@ -169,7 +170,8 @@ final class TerminalConnection {
     init(settings: TerminalSettings,
          hostKeys: HostKeyStore = HostKeyStore(),
          loadIdentity: @escaping () throws -> SSHIdentity = { try SSHKeyStore.loadOrCreate() },
-         makeTransport: @escaping @MainActor () -> SSHTransport = { NIOSSHTransport() }) {
+         makeTransport: @escaping @MainActor () -> SSHTransport = { NIOSSHTransport() },
+         now: @escaping () -> Date = Date.init) {
         self.settings = settings
         self.sessionName = settings.lastSession
         self.sessionID = settings.lastSessionRef?.id
@@ -178,6 +180,7 @@ final class TerminalConnection {
         self.hostKeys = hostKeys
         self.loadIdentity = loadIdentity
         self.makeTransport = makeTransport
+        self.now = now
     }
 
     /// 화면이 `close()`를 빠뜨려도 기다리던 지문 확인을 끝내고 전송을 닫는다.
@@ -309,7 +312,7 @@ final class TerminalConnection {
         setSession(name, id: nil)
         autoReconnect = true
         teardown()
-        start(reconnecting: everConnected)
+        start(reconnecting: everConnected, checkStale: false)
     }
 
     /// 목록에서 지금 세션을 찾았을 때(이름이 바뀌었으면 맞춘다).
@@ -319,13 +322,17 @@ final class TerminalConnection {
     }
 
     /// 접속·제자리 이동 뒤 목록을 한 번 읽어 지금 세션의 이름·ID·만든 시각을 맞춘다(ID로 붙었으면 바뀐 이름을 받는다).
-    func syncCurrentSession() async {
+    /// 읽은 목록을 돌려준다(못 읽었으면 nil).
+    @discardableResult
+    func syncCurrentSession() async -> [TmuxSession]? {
         guard usesTmux, state == .connected,
               let result = try? await runTmux(TmuxCommand.list),
-              case .success(let list) = TmuxSessionList.parse(result),
-              let mine = TmuxSessionList.resolveCurrent(name: sessionName, id: sessionID, created: sessionCreated, in: list)
-        else { return }
-        noteCurrentSession(mine)
+              case .success(let list) = TmuxSessionList.parse(result)
+        else { return nil }
+        if let mine = TmuxSessionList.resolveCurrent(name: sessionName, id: sessionID, created: sessionCreated, in: list) {
+            noteCurrentSession(mine)
+        }
+        return list
     }
 
     private var currentRef: TmuxSessionRef? {
@@ -375,7 +382,9 @@ final class TerminalConnection {
 
     @ObservationIgnored private var currentTarget: Target?
 
-    private func start(reconnecting: Bool) {
+    /// `checkStale`: 12시간 넘게 연결하지 않았으면 세션을 열기 전에 마지막 세션을 확인·정리한다(`TmuxStaleSession`).
+    /// 시트에서 고른 세션으로 다시 붙을 때(`reattach`)는 확인하지 않는다.
+    private func start(reconnecting: Bool, checkStale: Bool = true) {
         attemptID += 1
         let id = attemptID
         let target = Target(host: settings.effectiveHost, port: settings.port, reconnecting: reconnecting)
@@ -404,6 +413,7 @@ final class TerminalConnection {
         usesTmux = settings.useTmux
         let command = TerminalCommand.exec(useTmux: settings.useTmux, session: sessionName, ref: currentRef, nonce: nonce)
         let useTmux = settings.useTmux
+        let stale = checkStale && useTmux && TmuxStaleSession.isStale(lastConnected: settings.lastConnected, now: now())
         let loadIdentity = loadIdentity
         // 기다리는 동안(접속·지문 결정·세션 시작) self를 강하게 붙잡지 않는다. 화면이 놓으면 deinit이 정리할 수 있게.
         attempt = Task { [weak self] in
@@ -429,8 +439,19 @@ final class TerminalConnection {
                                     })
                 // 전송이 지문 확인 없이 돌아와도 세션을 열지 않는다(fail closed).
                 guard let size = try self?.sessionSize(afterConnecting: id) else { return }
+                var command = command
+                var plan = TmuxStaleSession.Plan.reattach
+                if stale {
+                    // 확인에 실패하면(시간 초과·채널 오류) 아무것도 끝내지 않고 오늘처럼 붙는다.
+                    let probe = try? await t.run(TmuxStaleSession.probe, timeout: .seconds(5))
+                    guard let self, id == self.attemptID else { return }
+                    if let probe {
+                        plan = TmuxStaleSession.plan(probe, name: self.sessionName, ref: self.currentRef)
+                        command = self.applyStalePlan(plan, nonce: nonce) ?? command
+                    }
+                }
                 try await t.startSession(cols: size.cols, rows: size.rows, command: command)
-                self?.finishAttempt(id, reconnecting: target.reconnecting, useTmux: useTmux)
+                self?.finishAttempt(id, reconnecting: target.reconnecting, useTmux: useTmux, stalePlan: plan)
             } catch {
                 self?.failAttempt(id, error)
             }
@@ -444,16 +465,34 @@ final class TerminalConnection {
         return (cols, rows)
     }
 
-    private func finishAttempt(_ id: Int, reconnecting: Bool, useTmux: Bool) {
+    /// 정리하기로 했으면 지금 세션을 새 이름으로 바꾸고 그 접속 명령을 준다(`.replace`면 지난 세션을 먼저 끝냄).
+    private func applyStalePlan(_ plan: TmuxStaleSession.Plan, nonce: String) -> String? {
+        guard let fresh = plan.fresh else { return nil }
+        setSession(fresh, id: nil)
+        if case .replace(let old, _) = plan {
+            return TmuxCommand.attach(session: fresh, killing: old, nonce: nonce)
+        }
+        return TmuxCommand.attach(session: fresh, nonce: nonce)
+    }
+
+    private func finishAttempt(_ id: Int, reconnecting: Bool, useTmux: Bool, stalePlan: TmuxStaleSession.Plan) {
         guard id == attemptID else { return }
         attempt = nil
         state = .connected
         everConnected = true
+        settings.lastConnected = now()
+        if reconnecting { notice = TerminalNotice.reconnected(session: useTmux ? sessionName : nil) }
+        if case .keep = stalePlan { notice = stalePlan.notice }
         if useTmux {
             remember(sessionName, ref: currentRef)
-            Task { await syncCurrentSession() }
+            Task {
+                let list = await syncCurrentSession()
+                // 정리(`.replace`)는 접속 명령 안의 마지막 확인에 막힐 수 있어, 목록으로 실제 결과를 보고 알린다.
+                guard case .replace = stalePlan, id == self.attemptID, self.state == .connected,
+                      let text = TmuxStaleSession.outcomeNotice(stalePlan, sessions: list, currentID: sessionID) else { return }
+                notice = text
+            }
         }
-        if reconnecting { notice = TerminalNotice.reconnected(session: useTmux ? sessionName : nil) }
     }
 
     private func failAttempt(_ id: Int, _ error: Error) {
@@ -502,6 +541,8 @@ final class TerminalConnection {
     }
 
     private func teardown() {
+        // 연결돼 있던 것을 닫을 때(화면 닫기·백그라운드·다시 접속) 마지막 연결 시각을 적는다.
+        if state == .connected { settings.lastConnected = now() }
         attemptID += 1
         attempt = nil
         approvedAttempt = nil

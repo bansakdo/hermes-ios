@@ -18,6 +18,8 @@ private final class FakeTransport: SSHTransport {
     var asksHostKey = true
     private(set) var written: [[UInt8]] = []
     private(set) var startedCommand: String??
+    /// 세션을 열 때까지 돌린 exec 명령.
+    private(set) var ranBeforeStart: [String] = []
 
     init(number: Int, log: EventLog, presented: StoredHostKey) {
         self.number = number
@@ -37,6 +39,7 @@ private final class FakeTransport: SSHTransport {
     func startSession(cols: Int, rows: Int, command: String?) async throws {
         log.add("start#\(number)")
         startedCommand = .some(command)
+        ranBeforeStart = ran
     }
 
     func write(_ bytes: [UInt8]) { written.append(bytes) }
@@ -46,8 +49,13 @@ private final class FakeTransport: SSHTransport {
     /// true면 `releaseRun()`까지 결과를 붙잡는다(느린 망 흉내).
     var holdRun = false
     private var runWaiter: CheckedContinuation<Void, Never>?
+    /// 명령마다 결과를 다르게 줄 때(없으면 `runResult`).
+    var respond: ((String) -> SSHExecResult)?
+    var runError: Error?
     func run(_ command: String, timeout: Duration) async throws -> SSHExecResult {
         ran.append(command)
+        if let runError { throw runError }
+        if let respond { return respond(command) }
         if holdRun, command != TmuxCommand.list { await withCheckedContinuation { runWaiter = $0 } }
         return runResult
     }
@@ -88,6 +96,8 @@ final class TerminalConnectionTests: XCTestCase {
 
     private var hostKeys: HostKeyStore { HostKeyStore(blob: blob) }
 
+    private var clock = Date(timeIntervalSince1970: 1_800_000_000)
+
     private func makeConnection(presenting key: StoredHostKey? = nil,
                                 configure: @escaping (FakeTransport) -> Void = { _ in }) -> TerminalConnection {
         let presented = key ?? keyA
@@ -100,7 +110,8 @@ final class TerminalConnectionTests: XCTestCase {
                 configure(t)
                 self.transports.append(t)
                 return t
-            })
+            },
+            now: { [unowned self] in self.clock })
     }
 
     /// 메인 액터의 대기 중 작업이 돌 기회를 주며 조건을 기다린다.
@@ -599,6 +610,137 @@ final class TerminalConnectionTests: XCTestCase {
             XCTAssertEqual(TerminalErrorText.message(for: error), unreachable)
         }
     }
+
+    // MARK: - 12시간 넘게 쉰 뒤 들어올 때
+
+    private let hours: TimeInterval = 3600
+
+    /// `after`: 접속 뒤 목록 읽기(`TmuxCommand.list`)가 돌려줄 세션 줄.
+    private func staleTransport(sessions: String, panes: String, after: String = "") -> (FakeTransport) -> Void {
+        { t in
+            t.respond = { command in
+                command == TmuxStaleSession.probe
+                    ? SSHExecResult(stdout: sessions + TmuxStaleSession.panesMarker + "\n" + panes, stderr: "", exitStatus: 0)
+                    : SSHExecResult(stdout: command == TmuxCommand.list ? after : "", stderr: "", exitStatus: 0)
+            }
+        }
+    }
+
+    func testStaleIdleSessionIsReplacedBeforeAttaching() async throws {
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)
+        settings.lastSessionRef = TmuxSessionRef(id: "$0", created: 1_796_000_000)
+        let c = makeConnection(configure: staleTransport(sessions: "$0\thermes\t1\t1\t0\t1796000000\n",
+                                                         panes: "$0\t-zsh\tidle\n$0\tzsh\tidle\n"))
+        try await openTrusted(c)
+        XCTAssertEqual(transports[0].ran.first, TmuxStaleSession.probe)
+        // 확인은 세션을 열기 전에 한 번만, 같은 연결에서(화면 깜빡임·다시 접속 없음).
+        XCTAssertEqual(transports[0].ranBeforeStart, [TmuxStaleSession.probe])
+        XCTAssertEqual(transports.count, 1)
+        let command = try XCTUnwrap(transports[0].startedCommand ?? nil)
+        XCTAssertTrue(command.contains(#"tmux kill-session -t '\''$0'\''"#))
+        XCTAssertTrue(command.contains(#"tmux new-session -A -s '\''hermes'\''"#))
+        XCTAssertTrue(command.contains(#"tmux new-session -d -s '\''hermes-new-"#))   // 하나뿐인 세션이어도 서버 유지
+        XCTAssertFalse(command.contains("attach-session"))   // 지운 세션의 ID로 붙지 않는다
+        // 알림은 접속 뒤 목록에서 지난 세션이 실제로 사라졌는지 보고 정한다.
+        await waitUntil("cleanup notice") { c.notice == "오래된 세션 정리 · 새 세션" }
+        XCTAssertEqual(settings.lastSession, "hermes")
+        XCTAssertEqual(settings.lastConnected, clock)
+    }
+
+    func testBlockedKillShowsNoCleanupNotice() async throws {
+        // 확인 뒤 접속 직전에 바빠져 끝내지 못하고 같은 이름의 지난 세션($0)에 다시 붙었다: 정리 알림을 보이지 않는다.
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)
+        let c = makeConnection(configure: staleTransport(sessions: "$0\thermes\t1\t1\t0\t1796000000\n",
+                                                         panes: "$0\tzsh\tidle\n",
+                                                         after: "$0\thermes\t1\t1\t1\t1796000000\n"))
+        try await openTrusted(c)
+        await waitUntil("synced") { c.sessionID == "$0" }
+        await settle()
+        XCTAssertNil(c.notice)
+    }
+
+    func testBlockedKillThatOpenedAnotherSessionShowsKeepNotice() async throws {
+        // 지난 세션 `work`($1)를 끝내지 못했고 새 `hermes`($2)가 열렸다: 실제로 일어난 일(유지·새 세션)을 보인다.
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)
+        settings.lastSession = "work"
+        let c = makeConnection(configure: staleTransport(sessions: "$1\twork\t1\t1\t0\t1796000001\n",
+                                                         panes: "$1\tzsh\tidle\n",
+                                                         after: "$1\twork\t1\t1\t0\t1796000001\n$2\thermes\t1\t1\t1\t1796000002\n"))
+        try await openTrusted(c)
+        await waitUntil("keep notice") { c.notice == "실행 중인 세션 유지 · 새 세션" }
+        XCTAssertEqual(c.sessionName, "hermes")
+    }
+
+    func testStaleBusySessionIsKeptAndNewSessionOpens() async throws {
+        settings.lastConnected = clock.addingTimeInterval(-30 * hours)
+        let c = makeConnection(configure: staleTransport(sessions: "$0\thermes\t1\t1\t0\t1796000000\n",
+                                                         panes: "$0\tzsh\tidle\n$0\tsleep\tbusy\n"))
+        try await openTrusted(c)
+        let command = try XCTUnwrap(transports[0].startedCommand ?? nil)
+        XCTAssertFalse(command.contains("kill-session"))
+        XCTAssertTrue(command.contains(#"tmux new-session -A -s '\''session-2'\''"#))
+        XCTAssertEqual(c.sessionName, "session-2")
+        XCTAssertEqual(settings.lastSession, "session-2")
+        XCTAssertEqual(c.notice, "실행 중인 세션 유지 · 새 세션")
+    }
+
+    func testRecentOrUnknownLastConnectionAttachesAsBefore() async throws {
+        // 기록 없음(업데이트 직후)과 12시간 이내는 확인 없이 지난 세션에 붙는다.
+        let c = makeConnection()
+        try await openTrusted(c)
+        XCTAssertFalse(transports[0].ran.contains(TmuxStaleSession.probe))
+        XCTAssertEqual(settings.lastConnected, clock)
+        c.close()
+        clock = clock.addingTimeInterval(11 * hours)
+        c.open()
+        await waitUntil("reconnected") { c.state == .connected && transports.count == 2 }
+        XCTAssertFalse(transports[1].ran.contains(TmuxStaleSession.probe))
+        XCTAssertNil(c.notice)
+    }
+
+    func testLastConnectedRecordedWhenLeavingTheTerminal() async throws {
+        let c = makeConnection()
+        try await openTrusted(c)
+        clock = clock.addingTimeInterval(5 * hours)   // 5시간 동안 열어 둠
+        c.scenePhaseLeftActive()
+        XCTAssertEqual(settings.lastConnected, clock)
+        // 백그라운드에서 12시간 넘게 지난 뒤 돌아오면 같은 확인을 거친다.
+        clock = clock.addingTimeInterval(13 * hours)
+        c.scenePhaseBecameActive()
+        await waitUntil("reconnected") { c.state == .connected && transports.count == 2 }
+        XCTAssertEqual(transports[1].ran.first, TmuxStaleSession.probe)
+    }
+
+    func testStaleCheckSkippedWithoutTmuxAndFallsBackOnFailure() async throws {
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)
+        settings.useTmux = false
+        let plain = makeConnection()
+        try await openTrusted(plain)
+        XCTAssertEqual(transports[0].ran, [])
+        XCTAssertEqual(transports[0].startedCommand, .some(nil))
+        plain.close()
+
+        settings.useTmux = true
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)
+        settings.lastSession = "build"
+        let c = makeConnection { t in t.runError = SSHTransportError.closed }
+        c.open()
+        await waitUntil("connected") { c.state == .connected }
+        XCTAssertTrue(try XCTUnwrap(transports[1].startedCommand ?? nil).contains(#"-s '\''build'\''"#))
+        XCTAssertNil(c.notice)
+        XCTAssertEqual(settings.lastSession, "build")
+    }
+
+    func testReattachToChosenSessionNeverRunsStaleCheck() async throws {
+        let c = makeConnection()
+        try await openTrusted(c)
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)   // 강제로 오래된 기록
+        c.reattach(to: "build")
+        await waitUntil("reattached") { c.state == .connected && transports.count == 2 }
+        XCTAssertFalse(transports[1].ran.contains(TmuxStaleSession.probe))
+        XCTAssertEqual(c.sessionName, "build")
+    }
+
 }
 
 /// 실제 NIO 루프로 전송의 정리 경로를 확인한다. 실제 서버에는 접속하지 않는다(라우팅되지 않는 주소·닫힌 포트).

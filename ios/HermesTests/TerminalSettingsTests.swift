@@ -99,6 +99,19 @@ final class TerminalSettingsTests: XCTestCase {
         XCTAssertEqual(HostKeyDisplay.shortFingerprint("SHA256:q3VxJ0b7mWc2aT1sKp9yRZ8eH4uLfN6dGo5iX9Lk"), "SHA256:q3Vx…9Lk")
         XCTAssertEqual(HostKeyDisplay.shortFingerprint("SHA256:abc"), "SHA256:abc")
     }
+
+    func testLastConnectedPersistsAndStartsEmpty() throws {
+        let suite = "hermes.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let url = try XCTUnwrap(URL(string: "http://mac.example.test:8643"))
+        let first = TerminalSettings(defaults: defaults, serverURL: url)
+        XCTAssertNil(first.lastConnected)
+        let when = Date(timeIntervalSince1970: 1_800_000_000)
+        first.lastConnected = when
+        XCTAssertEqual(TerminalSettings(defaults: defaults, serverURL: url).lastConnected, when)
+    }
+
 }
 
 @MainActor
