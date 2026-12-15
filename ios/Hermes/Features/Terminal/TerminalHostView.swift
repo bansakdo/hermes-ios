@@ -9,13 +9,13 @@ import UIKit
 /// 터미널 뷰 하나를 다루는 손잡이. 뷰가 붙기 전에 들어온 출력은 모아 두었다가 붙을 때 넣는다.
 @MainActor
 final class TerminalHostController {
-    private weak var view: TerminalView?
+    private weak var view: HermesTerminalView?
     private var pending: [[UInt8]] = []
     private var menuInteraction: UIEditMenuInteraction?
 
     var onKeyboardVisibility: (Bool) -> Void = { _ in }
 
-    func attach(_ view: TerminalView) {
+    func attach(_ view: HermesTerminalView) {
         self.view = view
         let queued = pending
         pending = []
@@ -31,6 +31,8 @@ final class TerminalHostController {
     var isBracketedPasteEnabled: Bool { view?.terminalStateSnapshot().bracketedPasteMode ?? false }
 
     func showKeyboard() { _ = view?.becomeFirstResponder() }
+    /// 키보드를 거치지 않고 터미널에 보내기(붙여넣기·빠른 명령) 전에 부른다. 키보드가 이전 음절에 이어 조합하지 않게 한다.
+    func resetTextInput() { view?.resetTextInputContext() }
     func hideKeyboard() { _ = view?.resignFirstResponder() }
 
     /// D11: SwiftTerm 자체 선택을 켠다. 버퍼 전체(스크롤백 포함)를 고르고 시스템 복사 메뉴를 띄운다.
@@ -61,8 +63,8 @@ struct TerminalHostView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(connection: connection) }
 
-    func makeUIView(context: Context) -> TerminalView {
-        let view = TerminalView(frame: .zero)
+    func makeUIView(context: Context) -> HermesTerminalView {
+        let view = HermesTerminalView(frame: .zero)
         view.terminalDelegate = context.coordinator
         TerminalTheme.apply(to: view, dark: dark, fontSize: fontSize)
         context.coordinator.applied = Appearance(dark: dark, fontSize: fontSize)
@@ -77,7 +79,7 @@ struct TerminalHostView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: TerminalView, context: Context) {
+    func updateUIView(_ view: HermesTerminalView, context: Context) {
         let wanted = Appearance(dark: dark, fontSize: fontSize)
         if context.coordinator.applied != wanted {
             context.coordinator.applied = wanted
@@ -249,11 +251,14 @@ final class TerminalKeyBar: UIInputView, UIScrollViewDelegate {
         /// 강조색 글자(붙여넣기·⚡).
         var isAccent: Bool { self == .paste || self == .quickCommands }
 
+        /// 눌렀을 때 키보드를 거치지 않고 터미널에 바로 보내는 키.
+        var sendsToTerminal: Bool { [.esc, .tab, .pipe, .tilde, .up, .down, .left, .right].contains(self) }
+
         /// 꾹 누르면 반복하는 방향키.
         var repeats: Bool { [.up, .down, .left, .right].contains(self) }
     }
 
-    private weak var terminalView: TerminalView?
+    private weak var terminalView: HermesTerminalView?
     var onQuickCommands: () -> Void = {}
     var onHideKeyboard: () -> Void = {}
     var onPaste: () -> Void = {}
@@ -266,7 +271,7 @@ final class TerminalKeyBar: UIInputView, UIScrollViewDelegate {
     private let trailingFade = EdgeFadeView(leading: false)
     private var ctrlObserver: NSObjectProtocol?
 
-    init(terminalView: TerminalView) {
+    init(terminalView: HermesTerminalView) {
         self.terminalView = terminalView
         super.init(frame: CGRect(x: 0, y: 0, width: 390, height: 44), inputViewStyle: .keyboard)
         allowsSelfSizing = true
@@ -383,6 +388,8 @@ final class TerminalKeyBar: UIInputView, UIScrollViewDelegate {
     }
 
     private func perform(_ key: Key) {
+        // 키보드를 거치지 않고 보내는 키는 먼저 입력 문맥을 비운다(Esc 뒤 한글이 지운 음절에 이어 조합되지 않게).
+        if key.sendsToTerminal { terminalView?.resetTextInputContext() }
         switch key {
         case .paste: onPaste()
         case .esc: terminalView?.send([0x1B])
@@ -456,6 +463,7 @@ final class TerminalKeyBar: UIInputView, UIScrollViewDelegate {
         let fire = { [weak self] in
             guard let tv = self?.terminalView else { return }
             UIDevice.current.playInputClick()
+            tv.resetTextInputContext()
             switch key {
             case .up: tv.sendKeyUp()
             case .down: tv.sendKeyDown()
