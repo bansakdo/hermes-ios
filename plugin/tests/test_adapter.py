@@ -1574,6 +1574,110 @@ class SettingsTest(AdapterTestBase):
         self.assertEqual([e.text for e in self.handled], ["안녕"])
 
 
+class _StoreBackedCore:
+    """Core's route store for real (gateway/session.py ``SessionStore`` in a temp dir, state.db pinned off) under the
+    parts of core a chat's model goes through, following core's code: ``/model --session`` creates the route before it
+    persists the override (slash_commands_model.py ``_record_model_switch``) and keeps it in the conversation scope;
+    ``/new`` / ``/reset`` clears that scope and replaces the route (slash_commands_session.py, session.py
+    ``reset_session``); a turn uses the in-memory override, else the persisted one (run_agent_cache.py
+    ``_rehydrate_session_model_override``), else the default. ``turns`` records the model each message ran on."""
+
+    DEFAULT = "default-model"
+
+    def __init__(self, sessions_dir: pathlib.Path):
+        from gateway.config import GatewayConfig
+        from gateway.session import SessionStore
+        self.session_store = SessionStore(sessions_dir, GatewayConfig())
+        self.session_store._db = None  # never the live state.db
+        self.memory: dict[str, dict] = {}  # session key -> conversation scope: model / reasoning overrides
+        self.turns: list[str] = []
+
+    def _profile_name_for_source(self, *args, **kwargs):
+        return None
+
+    def _peek_session_state(self, key):
+        scope = self.memory.get(key)
+        return None if scope is None else SimpleNamespace(
+            conversation=SimpleNamespace(reasoning_override=scope.get("reasoning")))
+
+    def restart(self):
+        self.memory.clear()
+
+    async def handle(self, event):
+        store = self.session_store
+        key = store._generate_session_key(event.source)
+        command = event.get_command()
+        if command == "model":
+            model, _, rest = event.get_command_args().partition(" --provider ")
+            override = {"model": model, "provider": rest.split()[0]}
+            store.get_or_create_session(event.source)
+            store.set_model_override(key, override)
+            self.memory.setdefault(key, {})["model"] = override
+        elif command == "reasoning":
+            self.memory.setdefault(key, {})["reasoning"] = {"effort": event.get_command_args()}
+        elif command in ("new", "reset"):
+            self.memory.pop(key, None)
+            if store.reset_session(key) is None:
+                store.get_or_create_session(event.source, force_new=True)
+        else:
+            store.get_or_create_session(event.source)
+            override = self.memory.get(key, {}).get("model") or store.get_model_override(key)
+            if override is not None:
+                self.memory.setdefault(key, {})["model"] = override
+            self.turns.append(override["model"] if override else self.DEFAULT)
+
+
+class SettingsCoreStoreTest(AdapterTestBase):
+    """A new chat's chosen model against core's real route store: every message runs on it, also after a reset."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.adapter.QUEUE_POLL_FAST = self.adapter.QUEUE_POLL_SLOW = 0.005
+        self.adapter.QUEUE_START_TIMEOUT = 0.02
+        self.adapter.catalog = FakeCatalog()
+        home = pathlib.Path(self._tmp.name) / "home"
+        patcher = mock.patch.dict("os.environ", {"HERMES_HOME": str(home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.core = _StoreBackedCore(home / "sessions")
+        self.adapter.gateway_runner = self.core
+
+        async def handle(event):
+            self.handled.append(event)
+            await self.core.handle(event)
+
+        self.adapter.handle_message = handle
+        self.addAsyncCleanup(self.adapter.disconnect)
+        # What POST /messages does for a new chat with a chosen model (server.py post_message).
+        self.store.set_settings(self.chat, model={"provider": "provider-a", "id": "model-a"}, reasoning="high")
+        self.adapter.apply_settings(self.chat)
+
+    async def _send(self, *texts):
+        for i, text in enumerate(texts):
+            await _submit(self.adapter, self.chat, text, f"{text}-{len(self.handled)}-{i}")
+            for _ in range(40):  # the first message queues behind /model and /reasoning
+                if self.store.next_queued(self.chat) is None and not self.adapter._chat_busy(self.chat):
+                    break
+                await asyncio.sleep(0.01)
+
+    async def test_first_message_and_the_rest_run_on_the_chosen_model(self):
+        await self._send("하나", "둘")
+        self.assertEqual(self.core.turns, ["model-a", "model-a"])
+        key = self.adapter._source_session_key(self.adapter._source_for(self.chat))
+        self.assertEqual(self.core.session_store.get_model_override(key)["model"], "model-a")
+
+    async def test_a_typed_reset_keeps_the_chosen_model(self):
+        await self._send("하나", "/reset", "둘", "셋")
+        self.assertEqual(self.core.turns, ["model-a"] * 3)
+        self.assertEqual([e.text for e in self.handled].count("/model model-a --provider provider-a --session"), 2)
+
+    async def test_a_gateway_restart_keeps_the_chosen_model(self):
+        await self._send("하나")
+        self.core.restart()
+        await self._send("둘")
+        self.assertEqual(self.core.turns, ["model-a", "model-a"])
+
+
 class FakeCatalog:
     async def get(self):
         return {"default": {"provider": "openai-codex", "model": "gpt-6.1-sol", "reasoning": "medium"},
