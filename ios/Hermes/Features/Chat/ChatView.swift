@@ -90,6 +90,8 @@ struct ChatView: View {
     /// 셀 안 카드의 펼침·적던 글(도구 카드·생각 과정·승인 카드). 목록이 셀을 다시 써도 남게 화면이 든다.
     @State private var rowMemory = ChatRowMemory()
     @State private var focusNotice: String?
+    /// 텍스트 선택 시트에 띄운 메시지(말풍선 길게 누르기 메뉴의 `텍스트 선택`).
+    @State private var selectingMessage: ChatMessage?
     @State private var showScrollToBottom = false
     /// 목록(UICollectionView)으로 가는 명령: 보내기·`맨 아래로`·검색 이동.
     @State private var listCommands = ChatListCommands()
@@ -414,6 +416,9 @@ struct ChatView: View {
                 Button("새 대화") { confirm(localId, continueIn: nil) }
             }
         }
+        .sheet(item: $selectingMessage) { message in
+            MessageTextSheet(message: message).presentationBackground(Theme.bg)
+        }
         .sheet(isPresented: Binding(get: { pendingProfileAsk != nil }, set: { _ in })) {
             if let ask = pendingProfileAsk {
                 ProfileAskSheet(candidates: ask.candidates) { confirmProfile(ask.localId, profile: $0) }
@@ -522,6 +527,7 @@ struct ChatView: View {
             cancelQueued: { id in Task { _ = await store.cancelQueued(id) } },
             openAttachment: openAttachment,
             copy: { copyMessage($0) },
+            select: { selectingMessage = $0 },
             read: { read($0) },
             toggleTurn: { toggleTurn($0) },
             openWaitingPrompt: { openWaitingPrompt($0) },
@@ -1237,6 +1243,8 @@ struct ChatRowActions {
     var cancelQueued: (String) -> Void = { _ in }
     var openAttachment: (Attachment) -> Void = { _ in }
     var copy: (ChatMessage) -> Void = { _ in }
+    /// 텍스트 선택 시트를 연다.
+    var select: (ChatMessage) -> Void = { _ in }
     var read: (ChatMessage) -> Void = { _ in }
     var toggleTurn: (String) -> Void = { _ in }
     var openWaitingPrompt: (String) -> Void = { _ in }
@@ -1337,6 +1345,7 @@ struct ChatRowView: View {
                        onCancelQueued: { actions.cancelQueued(message.id) },
                        onOpenAttachment: actions.openAttachment,
                        onCopy: { actions.copy(message) },
+                       onSelect: { actions.select(message) },
                        onRead: { actions.read(message) },
                        onOpenLink: actions.openLink,
                        author: authorBadge(message),
@@ -1411,6 +1420,8 @@ private struct MessageRow: View, Equatable {
     var onCancelQueued: () -> Void = {}
     var onOpenAttachment: (Attachment) -> Void = { _ in }
     var onCopy: () -> Void = {}
+    /// 텍스트 선택 시트를 연다.
+    var onSelect: () -> Void = {}
     var onRead: () -> Void = {}
     /// `그룹으로 이어감` 줄을 눌렀을 때(링크 줄에만 쓴다).
     var onOpenLink: (String) -> Void = { _ in }
@@ -1549,6 +1560,10 @@ private struct MessageRow: View, Equatable {
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .strokeBorder(Theme.questionBorder, lineWidth: 1))
                     .opacity(message.isQueued ? 0.55 : message.isLocal && message.status != .failed ? 0.6 : 1)
+                    // 길게 누르기 메뉴(복사·텍스트 선택·공유). 미리보기는 말풍선 모양 그대로.
+                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .contextMenu { MessageMenuButtons(message: message, onCopy: onCopy, onSelect: onSelect) }
+                    .accessibilityActions { accessibilityMenuActions }
                     .accessibilityIdentifier("message.user")
             }
             if message.isVoice {
@@ -1603,6 +1618,24 @@ private struct MessageRow: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
+    /// 메뉴 항목의 동작(공유는 메뉴의 ShareLink만).
+    private func run(_ item: MessageMenuItem) -> () -> Void {
+        switch item {
+        case .copy: onCopy
+        case .select: onSelect
+        case .readAloud: onRead
+        case .share: {}
+        }
+    }
+
+    /// 질문 말풍선의 VoiceOver 동작(길게 누르기 메뉴와 같은 항목).
+    @ViewBuilder
+    private var accessibilityMenuActions: some View {
+        ForEach(MessageMenu.accessibilityItems(for: message, canReadAloud: canReadAloud), id: \.title) { item in
+            Button(item.title, action: run(item))
+        }
+    }
+
     private var assistantBubble: some View {
         VStack(alignment: .leading, spacing: 0) {
             ReasoningSection(text: hideReasoning ? nil : message.reasoning, reasoningMs: message.reasoningMs,
@@ -1610,35 +1643,17 @@ private struct MessageRow: View, Equatable {
                              memoryKey: ChatRowMemory.reasoningKey(message.id))
             // 길게 누르기 메뉴와 같은 동작(VoiceOver에서는 메뉴 대신 동작 목록으로 쓴다). 식별자 message.assistant는 본문 요소에 붙는다.
             AssistantMarkdown(text: message.content, streaming: message.status == .streaming,
-                              actions: message.status != .streaming && !message.content.isEmpty
-                                  ? [AnswerAction(name: "복사", run: onCopy)]
-                                      + (canReadAloud ? [AnswerAction(name: "소리 내어 읽기", run: onRead)] : [])
-                                  : [])
+                              actions: MessageMenu.accessibilityItems(for: message, canReadAloud: canReadAloud)
+                                  .map { AnswerAction(name: $0.title, run: run($0)) })
                 .foregroundStyle(Theme.text)
         }
+        // 스트리밍 중·빈 글에는 항목이 없어 메뉴가 뜨지 않는다(MessageMenu.items).
         .contextMenu {
-            // 스트리밍 중에는 메뉴를 주지 않는다(토큰마다 body가 다시 계산된다). 공유 글은 메뉴가 열릴 때만 만든다.
-            if message.status != .streaming && !message.content.isEmpty {
-                Button("복사", systemImage: "doc.on.doc", action: onCopy)
-                Button("소리 내어 읽기", systemImage: "speaker.wave.2", action: onRead)
-                    .disabled(!canReadAloud)
-                    .accessibilityHint(canReadAloud ? "" : VoiceCallController.audioLockedHint)
-                ShareLink(item: SharedAnswer(markdown: message.content), preview: SharePreview("답변")) {
-                    Label("공유", systemImage: "square.and.arrow.up")
-                }
-            }
+            MessageMenuButtons(message: message, canReadAloud: canReadAloud, onCopy: onCopy, onSelect: onSelect, onRead: onRead)
         }
         .padding(.vertical, 4)
         .padding(.trailing, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-/// 공유할 때에만 마크다운 기호를 뺀 글로 바꾼다(메뉴를 만들 때마다 파싱하지 않도록).
-private struct SharedAnswer: Transferable, Sendable {
-    let markdown: String
-    static var transferRepresentation: some TransferRepresentation {
-        ProxyRepresentation<SharedAnswer, String>(exporting: { MarkdownPlain.spoken($0.markdown) })
     }
 }
 
