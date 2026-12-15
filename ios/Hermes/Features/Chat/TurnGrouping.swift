@@ -13,13 +13,14 @@ enum ChatListItem: Equatable, Identifiable {
         switch self {
         case let .message(m, _): m.id
         case let .activity(a): "activity:" + a.id
-        case let .tools(r): "tools:" + r.id
+        case let .tools(r): r.turnId.map { "activity:" + $0 } ?? "tools:" + r.id
         }
     }
 }
 
 struct TurnActivity: Equatable {
-    /// 첫 묶인 메시지 id(없으면 최종 답변 id). 목록 칸 id의 바탕.
+    /// 턴을 여는 질문 id(잘린 기록처럼 질문이 없으면 첫 묶인 메시지, 그것도 없으면 최종 답변 id). 목록 칸 id의 바탕.
+    /// 진행 중 활동 줄(TurnGrouping.liveRun)과 같은 칸 id라, 턴이 끝날 때 줄을 빼고 넣지 않고 그 칸의 내용만 바뀐다.
     var id: String
     /// 최종 답변 id. 묶음의 생각 과정(최종 답변의 reasoning)을 펼친 상태의 키: id는 중간 답 id일 수 있어 그 답의 생각 과정과 겹친다.
     var finalId: String
@@ -71,6 +72,8 @@ enum TurnGrouping {
     /// 최종 답변 아래에 그대로 보인다. 끝난 뒤의 도구는 묶음에 들어간다.
     /// 묶음에는 최종 답변을 뺀 도구·중간 답이 들어가고 최종 답변의 생각 과정도 옮겨 간다. 묶음은 최종 답변 위
     /// (첫 묶인 메시지 자리 또는 최종 답변 바로 앞)에 놓고, user·system 줄은 제자리에 둔다.
+    /// 다만 진행 중인 마지막 턴(liveRun: 도구를 썼고 답변 중이거나 도는 도구가 있다)은 접지 않고 활동 줄 하나로 보인다:
+    /// 도구 사이 중간 답마다 접혔다 펼쳐지지 않게, 접기는 턴이 끝날 때 한 번이다.
     /// live: 지켜본 마지막 턴의 접기 단계(LiveFold). 그 턴이 접히는 모양일 때만 쓴다.
     static func items(messages: [ChatMessage], answering: Bool, live: LiveFold? = nil) -> [ChatListItem] {
         let starts = turnStarts(messages, answering: answering)
@@ -80,6 +83,10 @@ enum TurnGrouping {
             let end = n + 1 < starts.count ? starts[n + 1] : messages.count
             let isLast = n == starts.count - 1
             let turn = messages[start..<end]
+            if isLast, let run = liveRun(turn, answering: answering) {
+                appendLive(turn, run: run, to: &result)
+                continue
+            }
             let phase = isLast && live?.turnId == turn.first?.id ? live : nil
             append(turn, fold: fold(turn, isLast: isLast, answering: answering), live: phase, to: &result)
         }
@@ -89,7 +96,8 @@ enum TurnGrouping {
     static func lastTurn(messages: [ChatMessage], answering: Bool) -> LastTurn? {
         guard let start = turnStarts(messages, answering: answering).last, start < messages.count else { return nil }
         let turn = messages[start...]
-        return LastTurn(id: messages[start].id, collapses: fold(turn, isLast: true, answering: answering) != nil,
+        let collapses = liveRun(turn, answering: answering) == nil && fold(turn, isLast: true, answering: answering) != nil
+        return LastTurn(id: messages[start].id, collapses: collapses,
                         finalId: turn.last(where: { $0.role == .assistant })?.id)
     }
 
@@ -109,6 +117,36 @@ enum TurnGrouping {
 
     private static func running(_ m: ChatMessage) -> Bool { m.tool?.status == "running" }
 
+    /// 활동 줄에 모이는 도구(승인 카드가 달린 도구 줄은 제자리에 둔다).
+    private static func joinsLive(_ m: ChatMessage) -> Bool { m.role == .tool && m.promptId == nil }
+
+    /// 진행 중인 마지막 턴의 활동 줄: 턴의 도구를 모두 모은 도는 중 알약 하나. 턴이 끝날 때까지(답변 중이 꺼지고 도는
+    /// 도구도 없을 때까지) 같은 칸에 있고 글만 바뀐다(`생각 중` → `config.yaml 읽는 중` → `생각 중` …). 도구 사이에 중간
+    /// 답이 오거나 답변 중 표시가 잠깐 꺼져도 접었다 펼쳤다 하지 않는다(깜빡임). 끝나면 같은 칸 id의 턴 묶음 줄이 된다.
+    /// 질문으로 시작하는 턴만: 도구가 있거나, 답변 중인데 아직 아무 답·도구도 없을 때(첫 `생각 중`). 도구 없이 답이 나오기
+    /// 시작한 턴은 nil(예전처럼 답이 보이고, 입력 중 칸도 붙지 않는다).
+    static func liveRun(_ turn: ArraySlice<ChatMessage>, answering: Bool) -> ToolRun? {
+        guard let first = turn.first, first.role == .user else { return nil }
+        let tools = turn.filter(joinsLive)
+        let open = answering || tools.contains(where: running)
+        guard open else { return nil }
+        if tools.isEmpty {
+            guard answering, !turn.contains(where: { $0.role == .assistant || $0.role == .tool }) else { return nil }
+        }
+        return ToolRun(id: tools.first?.id ?? first.id, messages: tools, live: true, turnId: first.id)
+    }
+
+    /// 진행 중인 턴: 활동 줄을 첫 도구·답 자리(없으면 질문 바로 아래)에 두고, 도구는 그 줄에 모으고, 답(중간 답 포함)과
+    /// 승인 카드 도구 줄·대기 중인 내 메시지는 그대로 보인다.
+    private static func appendLive(_ turn: ArraySlice<ChatMessage>, run: ToolRun, to result: inout [ChatListItem]) {
+        let at = turn.firstIndex { $0.role == .tool || $0.role == .assistant } ?? turn.startIndex + 1
+        for i in turn.indices {
+            if i == at { result.append(.tools(run)) }
+            if !joinsLive(turn[i]) { result.append(.message(turn[i], hideReasoning: false)) }
+        }
+        if at == turn.endIndex { result.append(.tools(run)) }
+    }
+
     /// 이 턴을 접는다면 최종 답변과 묶음. 접지 않으면 nil.
     private static func fold(_ turn: ArraySlice<ChatMessage>, isLast: Bool, answering: Bool) -> Fold? {
         guard let finalIndex = turn.lastIndex(where: { $0.role == .assistant }) else { return nil }
@@ -125,7 +163,8 @@ enum TurnGrouping {
         let settled = final.status != .streaming && !(isLast && answering)
         let start = turn.first.flatMap { $0.role == .user && settled ? Date(serverTimestamp: $0.createdAt) : nil }
         let elapsed = start.flatMap { s in Date(serverTimestamp: final.updatedAt).map { Int(($0.timeIntervalSince(s) * 1000).rounded()) } }
-        let activity = TurnActivity(id: grouped.first?.id ?? final.id, finalId: final.id, messages: grouped, reasoning: reasoning,
+        let turnId = turn.first.flatMap { $0.role == .user ? $0.id : nil }
+        let activity = TurnActivity(id: turnId ?? grouped.first?.id ?? final.id, finalId: final.id, messages: grouped, reasoning: reasoning,
                                     reasoningMs: final.reasoningMs, toolCount: tools.count,
                                     failedCount: tools.filter { $0.tool?.status == "failed" }.count,
                                     elapsedMs: elapsed.map { max($0, 0) })

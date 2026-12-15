@@ -78,7 +78,7 @@ struct ToolRunView: View {
                 .accessibilityLabel(ToolActivity.accessibilityLabel(run))
                 .accessibilityHint(ToolActivity.accessibilityHint(expanded: expanded))
                 .accessibilityIdentifier(run.live ? "tool.activity" : "tool.summary")
-            if expanded { ToolRunList(run: run, highlightedId: highlightedId) }
+            if expanded && !run.messages.isEmpty { ToolRunList(run: run, highlightedId: highlightedId) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: run.live ? ToolActivity.livePhrase(run) : nil) { _, phrase in
@@ -98,6 +98,7 @@ struct ToolRunView: View {
     }
 
     private func toggle() {
+        guard !run.messages.isEmpty else { return }  // 첫 도구 전(`생각 중`)에는 펼칠 것이 없다
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
             if let memory { memory.toggle(key) } else { localExpanded.toggle() }
         }

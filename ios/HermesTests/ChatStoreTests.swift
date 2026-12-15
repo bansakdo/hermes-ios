@@ -1343,6 +1343,45 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertTrue(store.typingChatIds.contains("c_2"))
     }
 
+    /// 도구 사이의 중간 답이 끝나도 턴은 열려 있다: 답변 중이 다음 입력 중 틱까지 꺼지지 않는다(활동 줄이 접혔다 펼쳐지는
+    /// 깜빡임). 입력 중 표시만 내리고, 턴은 typing.stopped에서 닫는다.
+    func testInterimAnswerKeepsTheTurnOpenUntilTypingStops() async {
+        api.conversationsList = [conv("c_1")]
+        await store.refresh()
+        var sent = msg("m_0", role: .user, at: serverStamp(-5))
+        sent.dispatchState = "delivered"
+        store.apply(.messageCreated(sent))
+        store.apply(.typing(chatId: "c_1"))
+        store.apply(.messageCreated(msg("m_t", role: .tool, at: serverStamp(-4))))
+        store.apply(.messageCreated(msg("m_a1", role: .assistant, status: .streaming, at: serverStamp(-3))))
+        var interim = msg("m_a1", role: .assistant, status: .final, at: serverStamp(-3))
+        interim.updatedAt = serverStamp(-2)
+        store.apply(.messageUpdated(interim))
+        XCTAssertFalse(store.typingChatIds.contains("c_1"), "입력 중 칸은 내린다")
+        XCTAssertTrue(store.isAnswering("c_1"), "턴은 아직 열려 있다")
+        XCTAssertTrue(store.isAnswering("c_1", ignoringLocal: true))
+        store.apply(.typing(chatId: "c_1"))  // 다음 틱
+        store.apply(.messageCreated(msg("m_final", role: .assistant, status: .final, at: serverStamp(-1))))
+        XCTAssertTrue(store.isAnswering("c_1"), "끝 이벤트 전에는 최종 답인지 모른다")
+        store.apply(.typingStopped(chatId: "c_1"))
+        XCTAssertFalse(store.isAnswering("c_1"))
+        XCTAssertFalse(store.hasAnswering)
+    }
+
+    /// 끝 이벤트가 없는 예전 플러그인: 끝난 답 뒤 다음 틱이 잠깐(openTurnGrace) 안 오면 턴을 닫는다. 멈춤 줄은 바로 닫는다.
+    func testOpenTurnClosesShortlyAfterAFinalAnswerWithoutTicks() async throws {
+        api.conversationsList = [conv("c_1"), conv("c_2")]
+        await store.refresh()
+        store.apply(.typing(chatId: "c_1"))
+        store.apply(.messageCreated(msg("m_a", role: .assistant, status: .final, at: serverStamp(-1))))
+        XCTAssertTrue(store.isAnswering("c_1"))
+        try await Task.sleep(for: ChatStore.openTurnGrace + .milliseconds(400))
+        XCTAssertFalse(store.isAnswering("c_1"))
+        store.apply(.typing(chatId: "c_2"))
+        store.apply(.messageCreated(msg("m_s", chat: "c_2", role: .system, content: "답변 중단됨", at: serverStamp(0))))
+        XCTAssertFalse(store.isAnswering("c_2"))
+    }
+
     func testTypingStoppedDecodesAndUnknownEventsIgnored() {
         XCTAssertEqual(EventStream.decode(#"{"type":"typing.stopped","data":{"chat_id":"c_1"}}"#), .typingStopped(chatId: "c_1"))
         XCTAssertEqual(EventStream.decode(#"{"type":"typing.stopped","data":{}}"#), .unknown)

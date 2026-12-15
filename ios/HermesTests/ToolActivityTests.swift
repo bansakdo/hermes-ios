@@ -287,6 +287,28 @@ final class ToolActivityTests: XCTestCase {
         XCTAssertEqual(ChatRowModel.rows(items: streaming, typing: true).map(\.id), ["u", "a"])
     }
 
+    /// 진행 중인 턴(TurnGrouping.liveRun): 활동 줄은 중간 답 아래가 아니어도 입력 중 칸을 대신하고, 칸 id는 턴이 끝난 뒤의
+    /// 묶음 줄과 같아 끝날 때 줄이 빠졌다 들어오지 않고 그 칸만 다시 그린다.
+    func testLiveTurnLineReplacesTypingRowAndBecomesTheSummaryInPlace() {
+        let open = [msg("u", .user, dispatch: "delivered"), tool("t1"), msg("a1", .assistant), tool("t2")]
+        let live = ToolActivity.items(TurnGrouping.items(messages: open, answering: true), active: true)
+        XCTAssertEqual(shape(live), ["u", "{t1,t2}*", "a1"])
+        let liveRows = ChatRowModel.rows(items: live, typing: true)
+        XCTAssertEqual(liveRows.map(\.id), ["u", "activity:u", "a1"], "중간 답 아래 생각 중 칸을 따로 붙이지 않는다")
+        // 첫 도구 전에도 같은 칸이 `생각 중`이다(입력 중 칸이 아니다).
+        let start = ToolActivity.items(TurnGrouping.items(messages: [open[0]], answering: true), active: true)
+        XCTAssertEqual(ChatRowModel.rows(items: start, typing: true).map(\.id), ["u", "activity:u"])
+        if case let .tools(r) = start[1] {
+            XCTAssertEqual(ToolActivity.livePhrase(r), ToolActivity.thinking)
+            XCTAssertEqual(ToolActivity.accessibilityLabel(r), ToolActivity.thinking)
+        } else { XCTFail("활동 줄이 없다") }
+        // 턴이 끝나면 같은 칸이 묶음 줄이 된다: 넣기·지우기가 아니라 다시 구성.
+        let done = open + [msg("a2", .assistant)]
+        let endRows = ChatRowModel.rows(items: ToolActivity.items(TurnGrouping.items(messages: done, answering: false), active: false))
+        XCTAssertEqual(endRows.map(\.id), ["u", "activity:u", "a2"])
+        XCTAssertEqual(ChatRowModel.reconfigureIds(old: liveRows, new: endRows), ["activity:u"])
+    }
+
     func testToolsRowCarriesItsMessagesForHighlightAndHeight() {
         let list = ToolActivity.items(items([msg("u", .user), tool("t1"), tool("t2")]), active: false)
         let rows = ChatRowModel.rows(items: list, highlightedId: "t2")

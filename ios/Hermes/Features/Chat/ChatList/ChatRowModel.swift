@@ -118,8 +118,10 @@ struct ChatRowModel: Equatable, Identifiable {
         return rows
     }
 
-    /// 입력 중 칸 대신 이미 활동이 보이는가: 맨 아래 항목(대기·로컬 내 메시지는 건너뜀)이 도는 중 도구 줄이거나 흘러오는 답.
+    /// 입력 중 칸 대신 이미 활동이 보이는가: 진행 중인 턴의 활동 줄이 있거나(중간 답 아래에 있지 않아도), 맨 아래
+    /// 항목(대기·로컬 내 메시지는 건너뜀)이 도는 중 도구 줄이거나 흘러오는 답.
     private static func showsActivity(_ items: [ChatListItem]) -> Bool {
+        if items.contains(where: { if case let .tools(r) = $0 { r.turnId != nil } else { false } }) { return true }
         guard let i = ToolActivity.bottomIndex(items) else { return false }
         switch items[i] {
         case let .tools(r): return r.live
