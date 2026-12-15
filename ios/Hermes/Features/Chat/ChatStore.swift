@@ -1067,7 +1067,8 @@ final class ChatStore {
             return .failed
         }
         draftProfiles[localId] = profile
-        draftSettings[localId] = nil  // 고른 모델은 다른 프로필의 것일 수 있다
+        // 자동에서 고른 모델은 기본 프로필의 목록에서 왔다: 기본을 고르면 두고, 다른 프로필이면 버린다.
+        if profile != "default" { draftSettings[localId] = nil }
         return await deliver(local, to: nil, route: false)
     }
 
@@ -1228,7 +1229,9 @@ final class ChatStore {
 
     static let secretProfileMissingMessage = "시크릿 프로필 없음"
     /// 첫 메시지의 모델·추론 강도를 서버가 거절한 이유(POST /messages 400 error).
-    static let settingsRejections: Set<String> = ["unknown model", "reasoning not offered by this model"]
+    /// "model settings unavailable": 서버가 모델 목록을 읽지 못해 확인하지 못함(다시 고르거나 기본으로 보내면 된다).
+    static let settingsRejections: Set<String> = ["unknown model", "reasoning not offered by this model",
+                                                  "model settings unavailable"]
     static let settingsRejectedOnSendMessage = "모델 설정 실패 · 다시 선택 필요"
 
     /// 이 기기가 시작한 시크릿 대화인지.

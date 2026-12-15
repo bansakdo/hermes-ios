@@ -1140,6 +1140,24 @@ class ProfileAutoRouteApiTest(ServerTestBase):
         self.assertEqual([e.text for e in self.handled],
                          ["서버가 느려", "/model claude-x --provider anthropic --session", "/reasoning reset", "서버가 또 느려"])
 
+    async def test_a_resend_during_the_catalog_await_creates_nothing_more(self):
+        self._settings_ready()
+        self.judge({"profile": "ops", "confidence": 0.9, "candidates": ["ops"]})
+        slow = self.profiles.catalog
+
+        async def slow_catalog(name):
+            await asyncio.sleep(0.05)
+            return await slow(name)
+        self.profiles.catalog = slow_catalog
+        # A model ops does not offer: the check returns nothing to apply, after an await all the same.
+        body = {"chat_id": None, "text": "서버가 느려", "client_msg_id": "k1",
+                "model": {"provider": "custom:local", "id": "wide"}}
+        first, second = await asyncio.gather(*(self.client.post("/messages", json=body, headers=AUTH) for _ in range(2)))
+        a, b = await first.json(), await second.json()
+        self.assertEqual((first.status, second.status), (202, 202))
+        self.assertEqual(a["chat_id"], b["chat_id"])
+        self.assertEqual(len([c for c in self.store.list_conversations() if c["profile"] == "ops"]), 1)
+
     async def test_auto_without_a_profile_pick_uses_the_default_catalog(self):
         self._settings_ready()
         resp, body = await self._post(text="hi", model={"provider": "custom:local", "id": "wide"}, reasoning="high")
@@ -1411,6 +1429,37 @@ class NewChatSettingsApiTest(ServerTestBase):
             self.assertEqual((conv["model"], conv["reasoning"]), (None, None))
             await asyncio.sleep(0.1)
             self.assertEqual([e.text for e in self.handled], ["hi"])
+
+
+    async def test_catalog_failure_on_a_chosen_profile_is_a_400_the_app_can_answer(self):
+        def boom():
+            raise RuntimeError("down")
+
+        self.adapter.catalog = ModelCatalog(boom)
+        with self.assertLogs("hermes_app.server", "WARNING"):
+            resp, body = await self._post(text="hi", profile="default", reasoning="high")
+        self.assertEqual((resp.status, body), (400, {"error": "model settings unavailable"}))
+        self.assertEqual(len(self.store.list_conversations()), 1)
+        resp, body = await self._post(text="hi", profile="default")  # without a choice it goes through
+        self.assertEqual(resp.status, 202)
+
+    async def test_malformed_settings_are_ignored_where_they_are_not_used(self):
+        resp, body = await self._post(chat_id=self.existing["chat_id"], text="a", model="wide", reasoning=3)
+        self.assertEqual((resp.status, body["routed"]), (202, "existing"), body)
+        resp, body = await self._post(text="b", model="wide")  # the router attaches it to the existing chat
+        self.assertEqual((resp.status, body["chat_id"]), (202, self.existing["chat_id"]), body)
+
+    async def test_settings_of_a_chat_removed_after_the_attachment_race_are_dropped(self):
+        def lost_race(*args, **kwargs):
+            raise ValueError("claimed")
+
+        self.adapter.store_user_message = lost_race
+        resp, body = await self._post(text="hi", profile="default", reasoning="high")
+        self.assertEqual((resp.status, body), (400, {"error": "attachment_ids are unknown or already used"}))
+        self.assertEqual(len(self.store.list_conversations()), 1)
+        self.assertEqual(self.adapter._settings_pending, {})
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.handled, [])
 
 
 class AttachmentsApiTest(ServerTestBase):

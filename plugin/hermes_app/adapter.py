@@ -2096,6 +2096,11 @@ class HermesAppAdapter(BasePlatformAdapter):
 
     # -- per-conversation model and reasoning ----------------------------------
 
+    def discard_settings(self, chat_id: str) -> None:
+        """Forget a settings hand-off that was marked but must not run (the conversation is removed right away)."""
+        self._settings_pending.pop(chat_id, None)
+        self._settings_synced.discard(chat_id)
+
     def apply_settings(self, chat_id: str, *, model: bool = True, reasoning: bool = True,
                        previous: dict | None = None) -> None:
         """Hand the chat's stored model / reasoning effort to Hermes as ``/model`` and ``/reasoning`` commands.

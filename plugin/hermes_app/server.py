@@ -1154,13 +1154,22 @@ def _SECRET_COMMAND_BLOCKED() -> web.Response:
     return web.json_response({"error": "secret_command_blocked"}, status=400)
 
 
-async def _new_chat_settings(adapter, profile: str | None, settings: tuple[dict | None, str | None], *,
+# The first message's settings could not be checked (catalog failure): a 400 the app answers by letting the user
+# choose again (or send without a model), not a 500 that a retry would repeat.
+_FIRST_SETTINGS_UNCHECKED = "model settings unavailable"
+
+
+async def _new_chat_settings(adapter, profile: str | None,
+                             settings: tuple[dict | None, str | None] | web.Response, *,
                              strict: bool = True) -> tuple[dict | None, str | None] | web.Response | None:
     """The first message's model / reasoning checked against the catalog of the profile the new conversation is
     pinned to (None: the default catalog). None when nothing (left) to apply.
     ``strict`` (the client chose the profile): a choice the catalog does not offer is a 400. Otherwise (the routers
     picked the profile, the client chose from the default catalog) what that profile does not offer falls back to
-    its default without an error: an unknown model drops the whole choice, an effort the model lacks drops only it."""
+    its default without an error: an unknown model drops the whole choice, an effort the model lacks drops only it.
+    ``settings`` is _settings_body's result: a malformed body is answered here, only when a conversation is created."""
+    if isinstance(settings, web.Response):
+        return settings
     model, reasoning = settings
     if model is None and reasoning is None:
         return None
@@ -1172,10 +1181,8 @@ async def _new_chat_settings(adapter, profile: str | None, settings: tuple[dict 
     except ProfileError:
         return web.json_response({"error": "profile unavailable"}, status=409) if strict else None
     except Exception as exc:
-        if not strict:
-            logger.warning("hermes-app: first-message settings skipped (%s)", type(exc).__name__)
-            return None
-        return _catalog_unavailable(exc)
+        logger.warning("hermes-app: first-message settings not checked (%s)", type(exc).__name__)
+        return _bad_request(_FIRST_SETTINGS_UNCHECKED) if strict else None
     if not isinstance(checked, web.Response) and checked == (None, None):
         return None
     return checked
@@ -1221,9 +1228,9 @@ async def post_message(request: web.Request) -> web.Response:
     # after): checked strictly (400) against an explicitly chosen profile, leniently (fall back to the default)
     # against a profile the routers picked. Ignored when the message goes into an existing conversation (chat_id
     # given, or the router attaches it) and for a secret conversation (its profile's own settings apply).
+    # A malformed choice is refused only where it would be used (_new_chat_settings).
     first_settings = _settings_body(body)
-    if isinstance(first_settings, web.Response):
-        return first_settings
+    settings_chosen = isinstance(first_settings, web.Response) or first_settings != (None, None)
     chosen_settings = None
     # ``profile`` pins a NEW conversation to a served Hermes profile ("default" = none). An existing conversation
     # keeps the profile it started with (its session key depends on it), so a different one is refused.
@@ -1296,7 +1303,9 @@ async def post_message(request: web.Request) -> web.Response:
         if chat_id is None:
             # The routers picked the profile: what it does not offer falls back to its default (no 400).
             chosen_settings = await _new_chat_settings(adapter, profile, first_settings, strict=False)
-            if chosen_settings is not None:  # a resend that won the catalog await
+            if isinstance(chosen_settings, web.Response):
+                return chosen_settings
+            if settings_chosen:  # a resend that won the catalog await (whatever it returned)
                 existing = adapter.store.get_message_by_client_msg_id(client_msg_id)
                 if existing is not None:
                     return _retried(request.app, adapter, existing)
@@ -1336,6 +1345,7 @@ async def post_message(request: web.Request) -> web.Response:
             profile_route=profile_route if profile_route != "none" else None, via=via)
     except ValueError:  # another request claimed an attachment meanwhile
         if created_chat:
+            adapter.discard_settings(chat_id)  # nothing goes to core for it
             adapter.store.delete_conversation(chat_id)  # no empty conversation left behind
         return _bad_request("attachment_ids are unknown or already used")
     if msg is None:  # the conversation was deleted meanwhile

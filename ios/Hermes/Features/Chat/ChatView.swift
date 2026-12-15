@@ -487,8 +487,9 @@ struct ChatView: View {
                         .foregroundStyle(Theme.muted)
                 } else {
                     NewChatRecentsView(recents: recents) { id in
-                        // 글·첨부(준비 중 포함)·고른 프로필이 있으면 새 대화 화면을 아래에 남긴다.
-                        navigation.continueConversation(id, keepingDraft: hasContent || preparingAttachments > 0 || newChatProfile != nil)
+                        // 글·첨부(준비 중 포함)·고른 프로필·모델이 있으면 새 대화 화면을 아래에 남긴다.
+                        navigation.continueConversation(id, keepingDraft: hasContent || preparingAttachments > 0 || newChatProfile != nil
+                                                                    || newChatSettings != nil)
                     }
                     .chatReadableWidth(readableWidth)
                 }

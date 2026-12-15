@@ -91,6 +91,29 @@ final class NewChatModelStoreTests: XCTestCase {
         XCTAssertNil(store.chatSettings["c_new"])
     }
 
+    func testUncheckedSettingsAlsoAskToPickAgain() async {
+        api.sendError = .badRequest("model settings unavailable")
+        let outcome = await store.send(text: "hi", in: nil, profile: "default", settings: luna)
+        XCTAssertEqual(outcome, .settingsRejected(text: "hi", attachments: []))
+        XCTAssertEqual(store.lastMutationError, "모델 설정 실패 · 다시 선택 필요")
+    }
+
+    func testProfileAnswerKeepsAutoSettingsOnlyForTheDefaultProfile() async throws {
+        let ask = PostMessageResponse(chatId: nil, message: nil, routed: "new", profile: nil, profileRoute: "asked",
+                                      profileCandidates: ["work", "default"])
+        api.profileRouteNext = ask
+        _ = await store.send(text: "hi", in: nil, settings: luna)
+        var localId = try XCTUnwrap(store.messages[ChatStore.draftChatId]?.first?.id)
+        _ = await store.confirmProfile(localId, profile: "default")
+        XCTAssertEqual(api.sendSettings, [luna, luna], "기본 프로필이면 기본 목록에서 고른 값이 그대로 맞다")
+
+        api.profileRouteNext = ask
+        _ = await store.send(text: "again", in: nil, settings: luna)
+        localId = try XCTUnwrap(store.messages[ChatStore.draftChatId]?.first?.id)
+        _ = await store.confirmProfile(localId, profile: "work")
+        XCTAssertEqual(api.sendSettings.suffix(2), [luna, nil], "다른 프로필이면 그 프로필 기본")
+    }
+
     func testOtherBadRequestsKeepTheSettingsForTheRetry() async throws {
         api.sendError = .badRequest("text is required")
         let outcome = await store.send(text: "hi", in: nil, profile: "default", settings: luna)
