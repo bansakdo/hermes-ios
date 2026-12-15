@@ -1271,6 +1271,102 @@ class PinnedSettingsApiTest(ServerTestBase):
         self.assertEqual((status, body), (409, {"error": "profile unavailable"}))
 
 
+class NewChatSettingsApiTest(ServerTestBase):
+    """POST /messages ``model`` / ``reasoning``: the first message of a new conversation starts it on that model and
+    effort (checked against the chosen profile's catalog, handed to core before the message). Ignored for a message
+    that goes into an existing conversation."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.adapter.gateway_runner = FakeRunner()
+        self.adapter.load_served_profiles = lambda: frozenset({"default", "support"})
+        self.adapter.catalog = ModelCatalog(lambda: CATALOG)
+        self.adapter.profiles = FakeProfiles(
+            catalogs={"support": ModelCatalog(lambda: PinnedSettingsApiTest.PROFILE_CATALOG)})
+        self.adapter.QUEUE_POLL_FAST = self.adapter.QUEUE_POLL_SLOW = 0.005
+        self.adapter.QUEUE_START_TIMEOUT = 0.02
+        self.addAsyncCleanup(self.adapter.disconnect)
+        self.existing = self.store.create_conversation("existing")
+        self.router = FakeRouter(RouteDecision("existing", self.existing["chat_id"], 0.95, "r"))
+        self.adapter.router = self.router
+
+    async def _post(self, **body):
+        body.setdefault("chat_id", None)
+        resp = await self.client.post("/messages", json=body, headers=AUTH)
+        return resp, await resp.json()
+
+    async def test_first_message_starts_the_chat_on_the_chosen_model(self):
+        resp, body = await self._post(text="hello", client_msg_id="n1", profile="default",
+                                      model={"provider": "custom:local", "id": "wide"}, reasoning="high")
+        self.assertEqual((resp.status, body["routed"]), (202, "new"), body)
+        chat = body["chat_id"]
+        conv = self.store.get_conversation(chat)
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "custom:local", "id": "wide"}, "high"))
+        await asyncio.sleep(0.2)
+        # The settings go to core before the first message (it waited behind them).
+        self.assertEqual([e.text for e in self.handled],
+                         ["/model wide --provider custom:local --session", "/reasoning high", "hello"])
+        self.assertTrue(all(e.source.chat_id == chat for e in self.handled))
+        settings = await (await self.client.get(f"/conversations/{chat}/settings", headers=AUTH)).json()
+        self.assertEqual(settings, {"model": {"provider": "custom:local", "id": "wide"}, "reasoning": "high"})
+
+    async def test_pinned_profile_checks_its_own_catalog(self):
+        resp, body = await self._post(text="hi", profile="support",
+                                      model={"provider": "anthropic", "id": "claude-x"}, reasoning="high")
+        self.assertEqual(resp.status, 202, body)
+        await asyncio.sleep(0.2)
+        self.assertEqual([(e.text, e.source.profile) for e in self.handled],
+                         [("/model claude-x --provider anthropic --session", "support"),
+                          ("/reasoning high", "support"), ("hi", "support")])
+
+    async def test_reasoning_alone_keeps_the_default_model(self):
+        resp, body = await self._post(text="hi", profile="default", reasoning="low")
+        self.assertEqual(resp.status, 202, body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), (None, "low"))
+        await asyncio.sleep(0.2)
+        self.assertEqual([e.text for e in self.handled], ["/reasoning low", "hi"])
+
+    async def test_invalid_settings_are_refused_and_create_nothing(self):
+        bad = [
+            ({"model": {"provider": "nope", "id": "x"}}, "unknown model"),
+            ({"model": {"provider": "anthropic", "id": "claude-x"}}, "unknown model"),  # support's, not default's
+            ({"model": "wide"}, "model must be null or {provider, id}"),
+            ({"reasoning": 3}, "reasoning must be a string or null"),
+            ({"reasoning": "ultra"}, "reasoning not offered by this model"),
+            ({"model": {"provider": "custom:local", "id": "plain"}, "reasoning": "low"},
+             "reasoning not offered by this model"),
+        ]
+        for extra, error in bad:
+            resp, body = await self._post(text="hi", profile="default", **extra)
+            self.assertEqual((resp.status, body), (400, {"error": error}), extra)
+        self.assertEqual(len(self.store.list_conversations()), 1)
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.handled, [])
+
+    async def test_ignored_when_the_message_goes_into_an_existing_chat(self):
+        chat = self.existing["chat_id"]
+        resp, body = await self._post(chat_id=chat, text="a", model={"provider": "custom:local", "id": "wide"},
+                                      reasoning="high")
+        self.assertEqual((resp.status, body["routed"]), (202, "existing"))
+        resp, body = await self._post(text="b", model={"provider": "custom:local", "id": "wide"})  # router attaches
+        self.assertEqual((resp.status, body["routed"], body["chat_id"]), (202, "existing", chat))
+        conv = self.store.get_conversation(chat)
+        self.assertEqual((conv["model"], conv["reasoning"]), (None, None))
+        await asyncio.sleep(0.2)
+        self.assertEqual([e.text for e in self.handled], ["a", "b"])
+
+    async def test_without_settings_nothing_changes(self):
+        for extra in ({}, {"model": None, "reasoning": None}):
+            self.handled.clear()
+            resp, body = await self._post(text="hi", profile="default", **extra)
+            self.assertEqual(resp.status, 202, body)
+            conv = self.store.get_conversation(body["chat_id"])
+            self.assertEqual((conv["model"], conv["reasoning"]), (None, None))
+            await asyncio.sleep(0.1)
+            self.assertEqual([e.text for e in self.handled], ["hi"])
+
+
 class AttachmentsApiTest(ServerTestBase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
