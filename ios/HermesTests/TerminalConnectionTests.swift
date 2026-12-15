@@ -615,12 +615,13 @@ final class TerminalConnectionTests: XCTestCase {
 
     private let hours: TimeInterval = 3600
 
-    private func staleTransport(sessions: String, panes: String) -> (FakeTransport) -> Void {
+    /// `after`: 접속 뒤 목록 읽기(`TmuxCommand.list`)가 돌려줄 세션 줄.
+    private func staleTransport(sessions: String, panes: String, after: String = "") -> (FakeTransport) -> Void {
         { t in
             t.respond = { command in
                 command == TmuxStaleSession.probe
                     ? SSHExecResult(stdout: sessions + TmuxStaleSession.panesMarker + "\n" + panes, stderr: "", exitStatus: 0)
-                    : SSHExecResult(stdout: "", stderr: "", exitStatus: 0)
+                    : SSHExecResult(stdout: command == TmuxCommand.list ? after : "", stderr: "", exitStatus: 0)
             }
         }
     }
@@ -640,9 +641,34 @@ final class TerminalConnectionTests: XCTestCase {
         XCTAssertTrue(command.contains(#"tmux new-session -A -s '\''hermes'\''"#))
         XCTAssertTrue(command.contains(#"tmux new-session -d -s '\''hermes-new-"#))   // 하나뿐인 세션이어도 서버 유지
         XCTAssertFalse(command.contains("attach-session"))   // 지운 세션의 ID로 붙지 않는다
-        XCTAssertEqual(c.notice, "오래된 세션 정리 · 새 세션")
+        // 알림은 접속 뒤 목록에서 지난 세션이 실제로 사라졌는지 보고 정한다.
+        await waitUntil("cleanup notice") { c.notice == "오래된 세션 정리 · 새 세션" }
         XCTAssertEqual(settings.lastSession, "hermes")
         XCTAssertEqual(settings.lastConnected, clock)
+    }
+
+    func testBlockedKillShowsNoCleanupNotice() async throws {
+        // 확인 뒤 접속 직전에 바빠져 끝내지 못하고 같은 이름의 지난 세션($0)에 다시 붙었다: 정리 알림을 보이지 않는다.
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)
+        let c = makeConnection(configure: staleTransport(sessions: "$0\thermes\t1\t1\t0\t1796000000\n",
+                                                         panes: "$0\tzsh\tidle\n",
+                                                         after: "$0\thermes\t1\t1\t1\t1796000000\n"))
+        try await openTrusted(c)
+        await waitUntil("synced") { c.sessionID == "$0" }
+        await settle()
+        XCTAssertNil(c.notice)
+    }
+
+    func testBlockedKillThatOpenedAnotherSessionShowsKeepNotice() async throws {
+        // 지난 세션 `work`($1)를 끝내지 못했고 새 `hermes`($2)가 열렸다: 실제로 일어난 일(유지·새 세션)을 보인다.
+        settings.lastConnected = clock.addingTimeInterval(-13 * hours)
+        settings.lastSession = "work"
+        let c = makeConnection(configure: staleTransport(sessions: "$1\twork\t1\t1\t0\t1796000001\n",
+                                                         panes: "$1\tzsh\tidle\n",
+                                                         after: "$1\twork\t1\t1\t0\t1796000001\n$2\thermes\t1\t1\t1\t1796000002\n"))
+        try await openTrusted(c)
+        await waitUntil("keep notice") { c.notice == "실행 중인 세션 유지 · 새 세션" }
+        XCTAssertEqual(c.sessionName, "hermes")
     }
 
     func testStaleBusySessionIsKeptAndNewSessionOpens() async throws {

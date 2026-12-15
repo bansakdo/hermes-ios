@@ -191,11 +191,16 @@ enum TmuxCommand {
             let id = ShellQuote.single(killing.id)
             // 확인과 접속 사이에 바뀌었을 수 있어 끝내기 직전에 다시 본다: 같은 세션(만든 시각), 붙은 클라이언트 0, 모든 패널 조용함.
             let same = #"[ "$(tmux display -p -t \#(id) '#{session_created} #{session_attached}' 2>/dev/null)" = "\#(killing.created) 0" ]"#
-            let quiet = "! tmux list-panes -s -t \(id) -F '#{pane_pid}' | while read -r p; do hq \"$p\" || echo busy; done | grep -q ."
+            // 패널 목록을 다시 읽지 못하거나 비어 있으면 바쁜 것으로 본다.
+            let quiet = "pp=$(tmux list-panes -s -t \(id) -F '#{pane_pid}' 2>/dev/null) && [ -n \"$pp\" ] && "
+                + "! printf '%s\\n' \"$pp\" | while read -r p; do hq \"$p\" || echo busy; done | grep -q ."
             // 하나뿐인 세션을 끝내면 tmux 서버가 내려가므로 새 세션을 임시 이름으로 먼저 만들고, 끝낸 뒤 이름을 맞춘다.
             let temp = ShellQuote.single("hermes-new-\(safeNonce(nonce))")
-            let swap = "tmux new-session -d -s \(temp) && tmux kill-session -t \(id)"
-                + " && tmux rename-session -t \(ShellQuote.single("=hermes-new-\(safeNonce(nonce))")) -- \(ShellQuote.single(formatEscaped(session)))"
+            // 끝내기나 이름 바꾸기가 실패하면 임시 세션을 지운다(목록에 남지 않게).
+            let tempTarget = ShellQuote.single("=hermes-new-\(safeNonce(nonce))")
+            let swap = "tmux new-session -d -s \(temp) && { tmux kill-session -t \(id)"
+                + " && tmux rename-session -t \(tempTarget) -- \(ShellQuote.single(formatEscaped(session)))"
+                + " || tmux kill-session -t \(tempTarget); }"
             return login("\(TmuxStaleSession.quietFunction) if \(same) && \(quiet); then \(swap); fi; \(byName)")
         }
         guard let ref, ref.isValid else { return login(byName) }
@@ -336,6 +341,16 @@ enum TmuxStaleSession {
             return .replace(old: last, fresh: freshName(existing: sessions.filter { $0.id != last.id }.map(\.name)))
         }
         return .keep(busy: last, fresh: freshName(existing: sessions.map(\.name)))
+    }
+
+    /// 접속 뒤 목록(`sessions`, 못 읽었으면 nil)으로 실제로 일어난 일에 맞는 알림을 고른다.
+    /// `.replace`인데 끝내기 직전 확인에 막혀 지난 세션이 남았으면: 그 세션에 다시 붙었으면 알림 없음,
+    /// 다른 새 세션이 열렸으면 유지 문구. 목록을 못 읽으면 알 수 없으므로 알림 없음.
+    static func outcomeNotice(_ plan: Plan, sessions: [TmuxSession]?, currentID: String?) -> String? {
+        guard case .replace(let old, _) = plan else { return plan.notice }
+        guard let sessions else { return nil }
+        guard sessions.contains(where: { $0.id == old.id && $0.created == old.created }) else { return plan.notice }
+        return currentID == old.id ? nil : Plan.keep(busy: old, fresh: "").notice
     }
 
     /// 기본 이름(`hermes`)이 비어 있으면 그것, 아니면 시트의 새 세션과 같은 `session-N`.

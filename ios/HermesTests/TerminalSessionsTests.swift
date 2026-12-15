@@ -447,4 +447,33 @@ final class TerminalSessionsTests: XCTestCase {
         let bad = TmuxSession(id: "$3; id", name: "hermes", windows: 1, activity: Date(), attached: 0, created: 5)
         XCTAssertEqual(TmuxCommand.attach(session: "x", killing: bad, nonce: "n1"), TmuxCommand.attach(session: "x", nonce: "n1"))
     }
+
+    func testSwapRemovesTempOnFailureAndNeedsPanes() throws {
+        let old = TmuxSession(id: "$3", name: "hermes", windows: 1, activity: Date(), attached: 0, created: 1_796_000_000)
+        let inner = try XCTUnwrap(ShellWords.split(TmuxCommand.attach(session: "hermes", killing: old, nonce: "n1"))?.last)
+        // 끝내기·이름 바꾸기가 실패하면 임시 세션을 지운다(목록에 남지 않게).
+        XCTAssertTrue(inner.contains("tmux new-session -d -s 'hermes-new-n1' && { tmux kill-session -t '$3' && "
+                                     + "tmux rename-session -t '=hermes-new-n1' -- 'hermes' || tmux kill-session -t '=hermes-new-n1'; }"))
+        // 패널 목록을 다시 읽지 못하거나 비어 있으면 바쁜 것으로 본다.
+        XCTAssertTrue(inner.contains(#"pp=$(tmux list-panes -s -t '$3' -F '#{pane_pid}' 2>/dev/null) && [ -n "$pp" ] && "#))
+    }
+
+    func testCleanupNoticeFollowsWhatHappened() {
+        let old = TmuxSession(id: "$0", name: "hermes", windows: 1, activity: Date(), attached: 0, created: 100)
+        let replace = TmuxStaleSession.Plan.replace(old: old, fresh: "hermes")
+        let gone = [TmuxSession(id: "$2", name: "hermes", windows: 1, activity: Date(), attached: 1, created: 200)]
+        XCTAssertEqual(TmuxStaleSession.outcomeNotice(replace, sessions: gone, currentID: "$2"), "오래된 세션 정리 · 새 세션")
+        // 끝내지 못하고 지난 세션에 다시 붙음: 알림 없음.
+        XCTAssertNil(TmuxStaleSession.outcomeNotice(replace, sessions: [old], currentID: "$0"))
+        // 끝내지 못했지만 다른 새 세션이 열림: 유지 문구.
+        XCTAssertEqual(TmuxStaleSession.outcomeNotice(replace, sessions: [old] + gone, currentID: "$2"), "실행 중인 세션 유지 · 새 세션")
+        // 목록을 못 읽음: 알 수 없으므로 알림 없음. 서버가 다시 떠 ID만 같으면(만든 시각 다름) 사라진 것.
+        XCTAssertNil(TmuxStaleSession.outcomeNotice(replace, sessions: nil, currentID: nil))
+        let reused = [TmuxSession(id: "$0", name: "hermes", windows: 1, activity: Date(), attached: 1, created: 300)]
+        XCTAssertEqual(TmuxStaleSession.outcomeNotice(replace, sessions: reused, currentID: "$0"), "오래된 세션 정리 · 새 세션")
+        // 정리가 없던 경우는 계획 그대로.
+        XCTAssertNil(TmuxStaleSession.outcomeNotice(.reattach, sessions: [], currentID: nil))
+        XCTAssertEqual(TmuxStaleSession.outcomeNotice(.keep(busy: old, fresh: "session-2"), sessions: nil, currentID: nil),
+                       "실행 중인 세션 유지 · 새 세션")
+    }
 }

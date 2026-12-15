@@ -322,13 +322,17 @@ final class TerminalConnection {
     }
 
     /// 접속·제자리 이동 뒤 목록을 한 번 읽어 지금 세션의 이름·ID·만든 시각을 맞춘다(ID로 붙었으면 바뀐 이름을 받는다).
-    func syncCurrentSession() async {
+    /// 읽은 목록을 돌려준다(못 읽었으면 nil).
+    @discardableResult
+    func syncCurrentSession() async -> [TmuxSession]? {
         guard usesTmux, state == .connected,
               let result = try? await runTmux(TmuxCommand.list),
-              case .success(let list) = TmuxSessionList.parse(result),
-              let mine = TmuxSessionList.resolveCurrent(name: sessionName, id: sessionID, created: sessionCreated, in: list)
-        else { return }
-        noteCurrentSession(mine)
+              case .success(let list) = TmuxSessionList.parse(result)
+        else { return nil }
+        if let mine = TmuxSessionList.resolveCurrent(name: sessionName, id: sessionID, created: sessionCreated, in: list) {
+            noteCurrentSession(mine)
+        }
+        return list
     }
 
     private var currentRef: TmuxSessionRef? {
@@ -477,14 +481,17 @@ final class TerminalConnection {
         state = .connected
         everConnected = true
         settings.lastConnected = now()
+        if reconnecting { notice = TerminalNotice.reconnected(session: useTmux ? sessionName : nil) }
+        if case .keep = stalePlan { notice = stalePlan.notice }
         if useTmux {
             remember(sessionName, ref: currentRef)
-            Task { await syncCurrentSession() }
-        }
-        if let text = stalePlan.notice {
-            notice = text
-        } else if reconnecting {
-            notice = TerminalNotice.reconnected(session: useTmux ? sessionName : nil)
+            Task {
+                let list = await syncCurrentSession()
+                // 정리(`.replace`)는 접속 명령 안의 마지막 확인에 막힐 수 있어, 목록으로 실제 결과를 보고 알린다.
+                guard case .replace = stalePlan, id == self.attemptID, self.state == .connected,
+                      let text = TmuxStaleSession.outcomeNotice(stalePlan, sessions: list, currentID: sessionID) else { return }
+                notice = text
+            }
         }
     }
 
