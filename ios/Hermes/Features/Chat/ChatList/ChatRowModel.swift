@@ -19,11 +19,13 @@ struct ChatRowModel: Equatable, Identifiable {
     enum Content: Equatable {
         case message(ChatMessage, hideReasoning: Bool)
         case activity(TurnActivity)
+        /// 잇단 도구 묶음(도는 중 한 줄 또는 요약 줄, 펼침은 ChatRowMemory.runKey).
+        case tools(ToolRun)
         /// 맨 위 `이전 메시지 더 보기`(불러오는 중이면 진행 표시).
         case loadOlder(loading: Bool)
         /// 맨 아래 `이후 메시지 더 보기`(창이 최신에 붙지 않았을 때. 불러오는 중이면 진행 표시).
         case loadNewer(loading: Bool)
-        /// 맨 아래 입력 중 표시.
+        /// 맨 아래 입력 중 표시(`생각 중` 줄).
         case typing
     }
 
@@ -48,12 +50,12 @@ struct ChatRowModel: Equatable, Identifiable {
     /// 앵커(화면을 지킬 행)가 될 수 있는 일반 행(메시지·묶음). 맨 위·아래 버튼과 입력 중 표시는 아니다.
     var isRegular: Bool {
         switch content {
-        case .message, .activity: true
+        case .message, .activity, .tools: true
         case .loadOlder, .loadNewer, .typing: false
         }
     }
 
-    /// 아직 실측하지 않은 행의 높이(셀 위아래 여백 포함): 질문 60, 도구 44, 답 240.
+    /// 아직 실측하지 않은 행의 높이(셀 위아래 여백 포함): 질문 60, 도구 44, 답 240, 도구 묶음·생각 중 54.
     var estimatedHeight: CGFloat {
         switch content {
         case let .message(m, _):
@@ -64,7 +66,8 @@ struct ChatRowModel: Equatable, Identifiable {
             case .tool, .system: 44
             }
         case .activity, .loadOlder, .loadNewer: 44
-        case .typing: 34
+        // 활동 줄(최소 44) + 셀 위아래 여백 10.
+        case .tools, .typing: 54
         }
     }
 
@@ -73,12 +76,14 @@ struct ChatRowModel: Equatable, Identifiable {
         switch content {
         case let .message(m, _): [m]
         case let .activity(a): a.messages
+        case let .tools(r): r.messages
         case .loadOlder, .loadNewer, .typing: []
         }
     }
 
     /// 목록 항목과 화면 상태로 칸 값을 만든다. 맨 위 버튼은 hasOlder일 때, 맨 아래 버튼은 hasNewer일 때,
-    /// 입력 중 표시는 typing일 때 붙는다.
+    /// 입력 중 표시는 typing일 때 붙는다. 다만 도는 중 도구 줄이 있으면(그 줄이 `생각 중`을 대신 보인다) 또는
+    /// 맨 아래가 흘러오는 답이면(글이 보이는 중) 붙이지 않는다: 활동 줄은 늘 하나.
     static func rows(items: [ChatListItem], hasOlder: Bool = false, loadingOlder: Bool = false,
                      hasNewer: Bool = false, loadingNewer: Bool = false, typing: Bool = false,
                      highlightedId: String? = nil, expandedTurns: Set<String> = [], expandedReports: Set<String> = [],
@@ -99,6 +104,8 @@ struct ChatRowModel: Equatable, Identifiable {
             case let .activity(a):
                 row = ChatRowModel(id: item.id, content: .activity(a), context: context)
                 row.expanded = expandedTurns.contains(a.id)
+            case let .tools(r):
+                row = ChatRowModel(id: item.id, content: .tools(r), context: context)
             }
             let inside = row.messages
             if let highlightedId, inside.contains(where: { $0.id == highlightedId }) { row.highlightedId = highlightedId }
@@ -107,8 +114,18 @@ struct ChatRowModel: Equatable, Identifiable {
             rows.append(row)
         }
         if hasNewer { rows.append(ChatRowModel(id: loadNewerId, content: .loadNewer(loading: loadingNewer), context: context)) }
-        if typing { rows.append(ChatRowModel(id: typingId, content: .typing, context: context)) }
+        if typing && !showsActivity(items) { rows.append(ChatRowModel(id: typingId, content: .typing, context: context)) }
         return rows
+    }
+
+    /// 입력 중 칸 대신 이미 활동이 보이는가: 맨 아래 항목(대기·로컬 내 메시지는 건너뜀)이 도는 중 도구 줄이거나 흘러오는 답.
+    private static func showsActivity(_ items: [ChatListItem]) -> Bool {
+        guard let i = ToolActivity.bottomIndex(items) else { return false }
+        switch items[i] {
+        case let .tools(r): return r.live
+        case let .message(m, _): return m.role == .assistant && m.status == .streaming
+        case .activity: return false
+        }
     }
 
     /// 다시 구성할 칸: 앞뒤 모두 있고 값이 바뀐 id(새로 생기거나 빠진 칸은 넣기·지우기로 처리한다). new 순서.

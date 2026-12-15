@@ -17,7 +17,7 @@ enum ToolCallPresentation {
     }
 
     /// 기억 도구가 저장을 승인 대기로 넘겼는가. 결과 JSON이 객체이고 `"staged": true`일 때만 참이다.
-    private static func isStagedMemory(_ call: ToolCall) -> Bool {
+    static func isStagedMemory(_ call: ToolCall) -> Bool {
         guard call.name == "memory", let data = call.result?.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let staged = obj["staged"] as? NSNumber,
@@ -218,7 +218,6 @@ struct ToolCallCard: View {
     @Environment(ChatRowMemory.self) private var memory: ChatRowMemory?
     @State private var localExpanded = false
     @State private var sheet: ToolSheetContent?
-    @Environment(TerminalPresenter.self) private var terminal: TerminalPresenter?
     // 파싱·JSON 정리는 카드를 만들 때 한 번만 한다(body는 자주 다시 계산된다). 스트리밍 중 부모가 다시 그려질 때
     // 카드가 새로 만들어지지 않게 MessageRow는 Equatable(.equatable())이다.
     private let status: (text: String, isFailure: Bool)
@@ -259,27 +258,7 @@ struct ToolCallCard: View {
             .accessibilityLabel(ToolCallPresentation.accessibilityLabel(call, diffSummary: diffSummary))
             .accessibilityValue(expanded ? "펼침" : "접힘")
             .accessibilityIdentifier("message.tool")
-            .contextMenu { terminalMenu }
-    }
-
-    /// terminal 카드만 메뉴가 있다. 명령 복사·터미널에서 열기(입력만, 실행은 사용자)는 명령이 있을 때, 결과 복사는 결과가 있을 때(서로 독립).
-    @ViewBuilder
-    private var terminalMenu: some View {
-        if let command = ToolCallPresentation.terminalCommand(call) {
-            Button { UIPasteboard.general.string = command } label: {
-                Label("명령 복사", systemImage: "doc.on.doc")
-            }
-            if let terminal, let input = ToolCallPresentation.terminalInputCommand(call) {
-                Button { terminal.open(initialInput: input) } label: {
-                    Label("터미널에서 열기", systemImage: "terminal")
-                }
-            }
-        }
-        if call.name.lowercased() == "terminal", let result {
-            Button { UIPasteboard.general.string = result } label: {
-                Label("결과 복사", systemImage: "doc.on.clipboard")
-            }
-        }
+            .contextMenu { ToolTerminalMenu(call: call, result: result) }
     }
 
     private var headerLabel: some View {
@@ -344,6 +323,33 @@ struct ToolCallCard: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
+    }
+}
+
+/// terminal 도구만 메뉴가 있다(카드 머리와 펼친 도구 목록의 한 줄이 같이 쓴다). 명령 복사·터미널에서 열기(입력만, 실행은
+/// 사용자)는 명령이 있을 때, 결과 복사는 결과가 있을 때(서로 독립).
+struct ToolTerminalMenu: View {
+    let call: ToolCall
+    /// 결과 칸 글(ToolCallPresentation.resultText). 카드는 만들 때 구한 값을 넘긴다.
+    let result: String?
+    @Environment(TerminalPresenter.self) private var terminal: TerminalPresenter?
+
+    var body: some View {
+        if let command = ToolCallPresentation.terminalCommand(call) {
+            Button { UIPasteboard.general.string = command } label: {
+                Label("명령 복사", systemImage: "doc.on.doc")
+            }
+            if let terminal, let input = ToolCallPresentation.terminalInputCommand(call) {
+                Button { terminal.open(initialInput: input) } label: {
+                    Label("터미널에서 열기", systemImage: "terminal")
+                }
+            }
+        }
+        if call.name.lowercased() == "terminal", let result {
+            Button { UIPasteboard.general.string = result } label: {
+                Label("결과 복사", systemImage: "doc.on.clipboard")
+            }
+        }
     }
 }
 
