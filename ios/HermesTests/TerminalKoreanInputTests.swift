@@ -128,24 +128,22 @@ final class TerminalKoreanInputTests: XCTestCase {
         XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "가가")
     }
 
-    /// 겹받침 '굯'(국 + ㅅ) 뒤 'ㅜ'(→ 국수). 기본 뷰는 '구국수'를 보냈다.
+    /// 겹받침 '굯'(국 + ㅅ) 뒤 'ㅜ'(→ 국수). SwiftTerm 1.99.3은 '구국수'를 보냈다(1.99.5 #864에서 고쳐짐).
     func testCompoundFinalThenVowelTypesOnce() {
         let steps: [Step] = [
             .type("ㄱ"), .replace(0, 1), .type("구"), .replace(0, 1), .type("국"),
             .replace(0, 1), .type("굯"), .replace(0, 1), .type("국수"),
         ]
-        XCTAssertEqual(play(steps, on: KoreanStockView(frame: .zero)).screen, "구국수")
         XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "국수")
     }
 
-    /// '않는지': '는' 뒤 'ㅈ'이 겹받침 '늕'이 되었다가 'ㅣ'에서 '는지'로 나뉜다. 기본 뷰는 글자를 더 보낸다(실측 '않느는지').
+    /// '않는지': '는' 뒤 'ㅈ'이 겹받침 '늕'이 되었다가 'ㅣ'에서 '는지'로 나뉜다. SwiftTerm 1.99.3은 '않느는지'를 보냈다(1.99.5 #864).
     func testAnneunji() {
         let steps: [Step] = [
             .type("ㅇ"), .replace(0, 1), .type("아"), .replace(0, 1), .type("안"), .replace(0, 1), .type("않"),
             .type("ㄴ"), .replace(0, 2), .type("않"), .type("느"), .replace(0, 2), .type("않"), .type("는"),
             .replace(0, 2), .type("않"), .type("늕"), .replace(0, 2), .type("않"), .type("는지"),
         ]
-        XCTAssertNotEqual(play(steps, on: KoreanStockView(frame: .zero)).screen, "않는지")
         XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "않는지")
     }
 
@@ -197,11 +195,18 @@ final class TerminalKoreanInputTests: XCTestCase {
         XCTAssertEqual(stock, "하세요")
     }
 
-    /// 겹받침을 낱자로 붙이는 일('달' + 'ㄱ' → '닭')은 SwiftTerm 1.99.3에 없다(1.99.4 #829). 기본 뷰와 같게 둔다.
-    func testDeviceCompoundFinalBehavesLikeStock() {
+    /// 겹받침 낱자 붙이기('달' + 'ㄱ' → '닭', SwiftTerm 1.99.4 #829).
+    func testDeviceCompoundFinal() {
         let steps: [Step] = [.type("ㄷ"), .replace(0, 1), .type("다"), .type("ㄹ"), .type("ㄱ")]
-        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen,
-                       play(steps, on: KoreanStockView(frame: .zero)).screen)
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "닭")
+    }
+
+    /// 받침을 낱자로 따로 보내는 키보드에서 '가나' + 'ㄴ'(→ '가난') 뒤 [가난] 고쳐 넣기 → '가', '나'.
+    /// 이 호출은 그 키보드의 'ㅏ' 입력(헛 + ㅔ → 허세와 같은 모양, 여기서는 '가나나')과 똑같아 지우기와 구별할 수 없다.
+    /// 그 키보드에게 문서는 '가나ㄴ'이라 지우기는 낱자 'ㄴ' 하나를 지우는 빈 선택 deleteBackward가 될 것이므로, 받침 옮김으로 본다.
+    func testDeviceJamoFinalThenReplaceIsTreatedAsResyllabification() {
+        let steps: [Step] = [.type("가나"), .type("ㄴ"), .replace(0, 2), .type("가"), .type("나")]
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "가나나")
     }
 
     func testAsciiControlAndReturnStillUseTerminalView() {
