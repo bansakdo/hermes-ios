@@ -1458,17 +1458,100 @@ class SettingsTest(AdapterTestBase):
             await _submit(self.adapter, self.chat, text, cid)
         self.assertEqual([e.text for e in self.handled], ["하나", "/reset", "둘"])
 
-    async def test_core_session_change_reapplies_stored_settings_once(self):
-        sessions = {self.key: "session-1"}
-        self.adapter.gateway_runner = SimpleNamespace(session_store=SimpleNamespace(peek_session_id=sessions.get))
-        self._set({"provider": "provider-b", "id": "model-b"}, None)
-        command = "/model model-b --provider provider-b --session"
+    def _fake_core(self):
+        """Core's route entry (session id, persisted /model override) and in-memory reasoning override for the chat,
+        set by the plugin's own commands as core would."""
+        core = SimpleNamespace(sid="session-1", model=None, reasoning=None)
+        runner = SimpleNamespace(
+            _profile_name_for_source=lambda *args, **kwargs: None,
+            session_store=SimpleNamespace(peek_session_id=lambda key: core.sid if key == self.key else None,
+                                          get_model_override=lambda key: core.model if key == self.key else None),
+            _peek_session_state=lambda key: SimpleNamespace(
+                conversation=SimpleNamespace(reasoning_override=core.reasoning)) if key == self.key else None)
+        self.adapter.gateway_runner = runner
+
+        async def handle(event):
+            self.handled.append(event)
+            if event.get_command() == "model":
+                core.model = {"model": event.get_command_args().split()[0]}
+            elif event.get_command() == "reasoning":
+                core.reasoning = {"effort": event.get_command_args()}
+
+        self.adapter.handle_message = handle
+        return core
+
+    def _boundary(self, core, sid):
+        """A conversation boundary core made on its own (/resume, a suspended or compression-exhausted route)."""
+        core.sid, core.model, core.reasoning = sid, None, None
+
+    async def test_core_session_boundary_reapplies_stored_settings_once(self):
+        core = self._fake_core()
+        self._set({"provider": "provider-b", "id": "model-b"}, "low")
+        commands = ["/model model-b --provider provider-b --session", "/reasoning low"]
         await _submit(self.adapter, self.chat, "하나", "c1")
         await _submit(self.adapter, self.chat, "둘", "c2")  # same session: nothing again
-        sessions[self.key] = "session-2"  # e.g. /resume or a suspended route replaced in core
+        self._boundary(core, "session-2")
         await _submit(self.adapter, self.chat, "셋", "c3")
         await _submit(self.adapter, self.chat, "넷", "c4")
-        self.assertEqual([e.text for e in self.handled], [command, "하나", "둘", command, "셋", "넷"])
+        self.assertEqual([e.text for e in self.handled], [*commands, "하나", "둘", *commands, "셋", "넷"])
+
+    async def test_compression_rotation_keeps_settings_and_sends_nothing(self):
+        core = self._fake_core()
+        self._set({"provider": "provider-b", "id": "model-b"}, "low")
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        core.sid = "session-1-compressed"  # new id, same conversation: core kept both overrides
+        await _submit(self.adapter, self.chat, "둘", "c2")
+        self.assertEqual([e.text for e in self.handled][-2:], ["하나", "둘"])
+        core.reasoning = None  # only the reasoning level is gone: only it goes in again
+        core.sid = "session-1-compressed-2"
+        await _submit(self.adapter, self.chat, "셋", "c3")
+        self.assertEqual([e.text for e in self.handled][-2:], ["/reasoning low", "셋"])
+
+    async def test_resume_resends_only_when_core_switched_the_conversation(self):
+        core = self._fake_core()
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        command = "/model model-a --provider provider-a --session"
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        await _submit(self.adapter, self.chat, "/resume", "c2")  # bare /resume only lists sessions
+        await _submit(self.adapter, self.chat, "둘", "c3")
+        await _submit(self.adapter, self.chat, "/resume older", "c4")
+        self._boundary(core, "session-0")  # what core's /resume did
+        await _submit(self.adapter, self.chat, "셋", "c5")
+        self.assertEqual([e.text for e in self.handled],
+                         [command, "하나", "/resume", "둘", "/resume older", command, "셋"])
+
+    async def test_only_new_and_its_alias_count_as_a_reset(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        command = "/model model-a --provider provider-a --session"
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        await _submit(self.adapter, self.chat, "/newline", "c2")  # another word, not /new
+        await _submit(self.adapter, self.chat, "둘", "c3")
+        await _submit(self.adapter, self.chat, "  /reset", "c4")  # core reads it as /reset too
+        await _submit(self.adapter, self.chat, "셋", "c5")
+        texts = [e.text for e in self.handled]
+        self.assertEqual(texts.count(command), 2)
+        self.assertEqual(texts[-2:], [command, "셋"])
+        self.assertEqual(texts[2:4], ["/newline", "둘"])
+
+    async def test_unreadable_core_session_warns_once_per_chat(self):
+        def broken(key):
+            raise RuntimeError("store")
+
+        self.adapter.gateway_runner = SimpleNamespace(_profile_name_for_source=lambda *args, **kwargs: None,
+                                                      session_store=SimpleNamespace(peek_session_id=broken))
+        with self.assertLogs("hermes_app.adapter", "WARNING") as logs:
+            for i in range(3):
+                await _submit(self.adapter, self.chat, f"m{i}", f"c{i}")
+        self.assertEqual(sum("core session of a chat unresolved" in line for line in logs.output), 1)
+
+    async def test_deleting_a_chat_forgets_its_settings_bookkeeping(self):
+        self._fake_core()
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        self.assertIn(self.chat, self.adapter._settings_session)
+        await self.adapter.purge_conversation(self.chat)
+        self.assertNotIn(self.chat, self.adapter._settings_session)
+        self.assertNotIn(self.chat, self.adapter._settings_synced)
 
     async def test_gateway_restart_reapplies_stored_settings(self):
         self._set({"provider": "provider-a", "id": "model-a"}, "low")

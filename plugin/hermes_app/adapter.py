@@ -544,6 +544,7 @@ class HermesAppAdapter(BasePlatformAdapter):
         # /reasoning only for one conversation, so a new core session (/new or /reset, /resume, a suspended or
         # compression-exhausted route) starts on the profile default and the stored settings must go in again.
         self._settings_session: dict[str, str] = {}
+        self._settings_session_unread: set[str] = set()  # chats whose session id read failed (warned once)
         # Chats whose /model + /reasoning commands are being handed to core right now: messages queue behind them.
         self._settings_inflight: set[str] = set()
         # Failure text of core's reply to the plugin's own /model or /reasoning, per chat (until checked).
@@ -1211,6 +1212,7 @@ class HermesAppAdapter(BasePlatformAdapter):
         if conv is None:
             return None
         was_group = conv.get("kind") == "group"
+        forget = [chat_id, *(self.store.lane_ids(chat_id) if was_group else [])]
         if was_group:  # every lane's turn stops first; lane output arriving from now on is dropped
             await self.group_runner.close(chat_id)
         self._deleting.add(chat_id)
@@ -1245,6 +1247,8 @@ class HermesAppAdapter(BasePlatformAdapter):
                     for key, profile in written:
                         self.store.remove_core_purge(key, profile)
             self._secret_chats.discard(chat_id)
+            for cid in forget:  # its settings bookkeeping goes with the rows
+                self.discard_settings(cid)
             await self._remove_cached_attachments(cached)
             return {"core_deleted": await self._purge_core(targets)}
         finally:
@@ -2124,6 +2128,7 @@ class HermesAppAdapter(BasePlatformAdapter):
         self._settings_pending.pop(chat_id, None)
         self._settings_synced.discard(chat_id)
         self._settings_session.pop(chat_id, None)
+        self._settings_session_unread.discard(chat_id)
 
     def apply_settings(self, chat_id: str, *, model: bool = True, reasoning: bool = True,
                        previous: dict | None = None) -> None:
@@ -2205,21 +2210,55 @@ class HermesAppAdapter(BasePlatformAdapter):
         return ok
 
     def _core_session_id(self, chat_id: str) -> str | None:
-        """The core session the chat's key points at now (None: no runner, no session yet, or unreadable)."""
+        """The core session the chat's key points at now (None: no runner, no session yet, or unreadable). A failed
+        read is logged once per chat (every hand-off asks)."""
         peek = getattr(getattr(getattr(self, "gateway_runner", None), "session_store", None), "peek_session_id", None)
         if not callable(peek):
             return None
         try:
             sid = peek(self._source_session_key(self._source_for(chat_id)))
         except Exception as exc:
-            logger.warning("hermes-app: core session of a chat unresolved (%s)", type(exc).__name__)
+            if chat_id not in self._settings_session_unread:
+                self._settings_session_unread.add(chat_id)
+                logger.warning("hermes-app: core session of a chat unresolved (%s)", type(exc).__name__)
             return None
+        self._settings_session_unread.discard(chat_id)
         return sid if isinstance(sid, str) and sid else None
 
+    def _core_settings_lost(self, chat_id: str, conv: dict) -> tuple[bool, bool]:
+        """(model, reasoning): which of the chat's stored settings core no longer holds for its session key. A
+        compression rotation moves the key to a new session id but keeps both, and re-sending them would only add a
+        "model switched" note and drop core's cached agent; a conversation boundary clears both. The model is read
+        from core's persisted route entry (lock-held, survives a restart), the reasoning level from its in-memory
+        conversation state; whatever cannot be read counts as lost (sent again, never skipped)."""
+        runner = getattr(self, "gateway_runner", None)
+        try:
+            key = self._source_session_key(self._source_for(chat_id))
+            model_lost = False
+            if conv["model"] is not None:
+                read = getattr(getattr(runner, "session_store", None), "get_model_override", None)
+                model_lost = not callable(read) or not read(key)
+            reasoning_lost = False
+            if conv["reasoning"] is not None:
+                peek = getattr(runner, "_peek_session_state", None)
+                state = peek(key) if callable(peek) else None
+                reasoning_lost = getattr(getattr(state, "conversation", None), "reasoning_override", None) is None
+            return model_lost, reasoning_lost
+        except Exception as exc:
+            logger.warning("hermes-app: core session settings unreadable (%s)", type(exc).__name__)
+            return conv["model"] is not None, conv["reasoning"] is not None
+
     async def _sync_settings(self, chat_id: str) -> None:
-        """First hand-off to a chat since the plugin started, or since core moved the chat to a new session (whose
-        overrides start empty): core's session overrides may be gone, so the stored non-default settings are sent
-        again. If core refuses (or the
+        """First hand-off to a chat since the plugin started, after a /new or /reset it handed over, or once core
+        moved the chat to a new session that lost the overrides (/resume, a suspended or compression-exhausted
+        route): the stored non-default settings are sent again, before the message.
+
+        Limit: a session core replaces inside the very turn of a message (get_or_create_session rotating a route,
+        e.g. a suspended one, while it admits that message) is only seen at the next hand-off, so that one message
+        runs on the profile default. Core has no idle or daily auto-reset for routed chats
+        (session_lifecycle._route_reset_reason), and its only pre-admission check is private, so none is made here.
+
+        If core refuses (or the
         commands cannot be built) the owner's stored choice is kept and the chat stays unsynced: the next hand-off
         tries again (reverting here would turn a passing refusal, e.g. core's stale-code guard, into a silent reset
         to the default)."""
@@ -2227,14 +2266,20 @@ class HermesAppAdapter(BasePlatformAdapter):
         recorded = self._settings_session.get(chat_id)
         if current is not None:
             self._settings_session[chat_id] = current
-        if chat_id in self._settings_synced and (recorded is None or current in (None, recorded)):
-            return
-        self._settings_synced.add(chat_id)
         conv = self.store.get_conversation(chat_id)
         if conv is None or (conv["model"] is None and conv["reasoning"] is None):
+            self._settings_synced.add(chat_id)
             return
-        pending = {"model": conv["model"] is not None, "reasoning": conv["reasoning"] is not None,
-                   "previous": {"model": None, "reasoning": None}}
+        if chat_id in self._settings_synced:
+            if recorded is None or current in (None, recorded):
+                return
+            model, reasoning = self._core_settings_lost(chat_id, conv)
+            if not (model or reasoning):  # e.g. a compression rotation: core kept them
+                return
+        else:
+            model, reasoning = conv["model"] is not None, conv["reasoning"] is not None
+        self._settings_synced.add(chat_id)
+        pending = {"model": model, "reasoning": reasoning, "previous": {"model": None, "reasoning": None}}
         try:
             commands = await self._settings_commands(chat_id, pending)
         except Exception:
