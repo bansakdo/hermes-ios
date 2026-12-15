@@ -103,8 +103,22 @@ enum MarkdownBlocks {
             if code.hasSuffix("\n") { code.removeLast() }
             let language = hint?.trimmingCharacters(in: .whitespaces)
             return .code(language: (language?.isEmpty ?? true) ? nil : language, text: code)
-        case .table:
-            let rows = node.children.map { row in row.children.map { trimmed($0.text) } }
+        case .table(let columns):
+            // 빈 칸은 글 조각이 없어 노드가 생기지 않는다. 칸 번호(columnIndex) 자리에 넣어 열이 밀리지 않게 한다.
+            let rows = node.children.map { row -> [AttributedString] in
+                var cells: [AttributedString] = []
+                for cell in row.children {
+                    guard case .tableCell(let index)? = cell.kind else { continue }
+                    if cells.count <= index {
+                        cells += Array(repeating: AttributedString(""), count: index - cells.count + 1)
+                    }
+                    cells[index] = trimmed(cell.text)
+                }
+                if cells.count < columns.count {
+                    cells += Array(repeating: AttributedString(""), count: columns.count - cells.count)
+                }
+                return cells
+            }
             guard let header = rows.first else { return nil }
             // 칸 수가 머리와 다른 행은 빈칸으로 채우거나 잘라 열을 맞춘다.
             let padded = rows.dropFirst().map { row in
