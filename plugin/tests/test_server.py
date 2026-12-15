@@ -1101,6 +1101,52 @@ class ProfileAutoRouteApiTest(ServerTestBase):
         self.assertEqual((resp.status, *self._fields(body)), (202, None, "none", []))
         self.assertEqual(await self._sources(), [("서버", None)] * 3)
 
+    def _settings_ready(self):
+        self.adapter.catalog = ModelCatalog(lambda: CATALOG)
+        self.profiles.catalogs["ops"] = ModelCatalog(lambda: PinnedSettingsApiTest.PROFILE_CATALOG)
+        self.adapter.QUEUE_POLL_FAST = self.adapter.QUEUE_POLL_SLOW = 0.005
+        self.adapter.QUEUE_START_TIMEOUT = 0.02
+        self.addAsyncCleanup(self.adapter.disconnect)
+
+    async def test_auto_picked_profile_takes_a_model_it_offers(self):
+        self._settings_ready()
+        self.judge({"profile": "ops", "confidence": 0.9, "candidates": ["ops"]})
+        resp, body = await self._post(text="서버가 느려", model={"provider": "anthropic", "id": "claude-x"},
+                                      reasoning="high")
+        self.assertEqual((resp.status, *self._fields(body)), (202, "ops", "auto", []), body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "anthropic", "id": "claude-x"}, "high"))
+        await asyncio.sleep(0.2)
+        self.assertEqual([(e.text, e.source.profile) for e in self.handled],
+                         [("/model claude-x --provider anthropic --session", "ops"), ("/reasoning high", "ops"),
+                          ("서버가 느려", "ops")])
+
+    async def test_auto_picked_profile_falls_back_to_its_default_without_an_error(self):
+        self._settings_ready()
+        self.judge({"profile": "ops", "confidence": 0.9, "candidates": ["ops"]})
+        # A default-catalog model that ops does not offer: the whole choice falls back to ops' default.
+        resp, body = await self._post(text="서버가 느려", client_msg_id="k1",
+                                      model={"provider": "custom:local", "id": "wide"}, reasoning="high")
+        self.assertEqual((resp.status, *self._fields(body)), (202, "ops", "auto", []), body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), (None, None))
+        # An offered model with an effort it lacks: the model applies, the effort falls back.
+        resp, body = await self._post(text="서버가 또 느려", client_msg_id="k2",
+                                      model={"provider": "anthropic", "id": "claude-x"}, reasoning="medium")
+        self.assertEqual(resp.status, 202, body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "anthropic", "id": "claude-x"}, None))
+        await asyncio.sleep(0.2)
+        self.assertEqual([e.text for e in self.handled],
+                         ["서버가 느려", "/model claude-x --provider anthropic --session", "/reasoning reset", "서버가 또 느려"])
+
+    async def test_auto_without_a_profile_pick_uses_the_default_catalog(self):
+        self._settings_ready()
+        resp, body = await self._post(text="hi", model={"provider": "custom:local", "id": "wide"}, reasoning="high")
+        self.assertEqual((resp.status, *self._fields(body)), (202, None, "none", []), body)
+        conv = self.store.get_conversation(body["chat_id"])
+        self.assertEqual((conv["model"], conv["reasoning"]), ({"provider": "custom:local", "id": "wide"}, "high"))
+
     async def test_auto_pick_that_is_no_longer_selectable_is_the_default(self):
         self.profiles.app_chat.discard("ops")  # app chat turned off between the card read and the create
         self.judge({"profile": "ops", "confidence": 0.99})

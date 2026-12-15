@@ -1154,20 +1154,31 @@ def _SECRET_COMMAND_BLOCKED() -> web.Response:
     return web.json_response({"error": "secret_command_blocked"}, status=400)
 
 
-async def _new_chat_settings(adapter, profile: str | None, settings: tuple[dict | None, str | None]
-                             ) -> tuple[dict | None, str | None] | web.Response | None:
+async def _new_chat_settings(adapter, profile: str | None, settings: tuple[dict | None, str | None], *,
+                             strict: bool = True) -> tuple[dict | None, str | None] | web.Response | None:
     """The first message's model / reasoning checked against the catalog of the profile the new conversation is
-    pinned to (None: the default catalog). None when nothing was chosen (both unset)."""
+    pinned to (None: the default catalog). None when nothing (left) to apply.
+    ``strict`` (the client chose the profile): a choice the catalog does not offer is a 400. Otherwise (the routers
+    picked the profile, the client chose from the default catalog) what that profile does not offer falls back to
+    its default without an error: an unknown model drops the whole choice, an effort the model lacks drops only it."""
     model, reasoning = settings
     if model is None and reasoning is None:
         return None
     try:
         catalog = adapter.catalog if profile is None else await adapter.profiles.catalog(profile)
-        return await _checked_settings(catalog, model, reasoning, reasoning_given=True)
+        if not strict and model is not None and await catalog.find(model["provider"], model["id"]) is None:
+            return None
+        checked = await _checked_settings(catalog, model, reasoning, reasoning_given=strict)
     except ProfileError:
-        return web.json_response({"error": "profile unavailable"}, status=409)
+        return web.json_response({"error": "profile unavailable"}, status=409) if strict else None
     except Exception as exc:
+        if not strict:
+            logger.warning("hermes-app: first-message settings skipped (%s)", type(exc).__name__)
+            return None
         return _catalog_unavailable(exc)
+    if not isinstance(checked, web.Response) and checked == (None, None):
+        return None
+    return checked
 
 
 async def post_message(request: web.Request) -> web.Response:
@@ -1207,8 +1218,9 @@ async def post_message(request: web.Request) -> web.Response:
     if secret_flag and text.lstrip().startswith("/"):  # see _SECRET_COMMAND_BLOCKED
         return _SECRET_COMMAND_BLOCKED()
     # ``model`` / ``reasoning`` start a NEW conversation on that model and effort (as PUT .../settings would right
-    # after). Ignored when the message goes into an existing conversation (chat_id given, or the router attaches it)
-    # and for a secret conversation (its profile's own settings apply).
+    # after): checked strictly (400) against an explicitly chosen profile, leniently (fall back to the default)
+    # against a profile the routers picked. Ignored when the message goes into an existing conversation (chat_id
+    # given, or the router attaches it) and for a secret conversation (its profile's own settings apply).
     first_settings = _settings_body(body)
     if isinstance(first_settings, web.Response):
         return first_settings
@@ -1282,9 +1294,8 @@ async def post_message(request: web.Request) -> web.Response:
                     return _retried(request.app, adapter, existing)
                 profile, profile_route = pdecision.profile, "auto"
         if chat_id is None:
-            chosen_settings = await _new_chat_settings(adapter, profile, first_settings)
-            if isinstance(chosen_settings, web.Response):
-                return chosen_settings
+            # The routers picked the profile: what it does not offer falls back to its default (no 400).
+            chosen_settings = await _new_chat_settings(adapter, profile, first_settings, strict=False)
             if chosen_settings is not None:  # a resend that won the catalog await
                 existing = adapter.store.get_message_by_client_msg_id(client_msg_id)
                 if existing is not None:
