@@ -69,6 +69,8 @@ final class TerminalKoreanInputTests: XCTestCase {
         return (Self.screen(recorder.bytes), document)
     }
 
+    // MARK: 시뮬레이터의 실제 두벌식 키보드 기록
+
     /// '가난' 입력 뒤 지우기 한 번(난 → 나): 키보드는 [가난]을 지우고 '가', '나'를 차례로 넣는다.
     let deleteFinalOfNan: [Step] = [
         .type("ㄱ"), .replace(0, 1), .type("가"), .replace(0, 1), .type("간"), .replace(0, 1), .type("가나"),
@@ -85,6 +87,17 @@ final class TerminalKoreanInputTests: XCTestCase {
     /// 같은 호출이 SwiftTerm 기본 뷰에서는 '가나나'가 된다(재현 확인). SwiftTerm이 고쳐지면 이 테스트를 지우고 하위 클래스도 걷어낸다.
     func testStockTerminalViewStillResendsDeletedSyllable() {
         XCTAssertEqual(play(deleteFinalOfNan, on: KoreanStockView(frame: .zero)).screen, "가나나")
+    }
+
+    /// 줄 가운데(앞에 공백)에서 '난' 지우기: 키보드는 [ 난]을 지우고 ' ', '나'를 넣는다. 기본 뷰는 '하 나나'.
+    func testDeletingFinalMidLineAfterSpace() {
+        let steps: [Step] = [
+            .type("ㅎ"), .replace(0, 1), .type("하"), .type(" "), .type("ㄴ"),
+            .replace(1, 3), .type(" "), .type("나"), .replace(1, 3), .type(" "), .type("난"),
+            .replace(1, 3), .type(" "), .type("나"),
+        ]
+        XCTAssertEqual(play(steps, on: KoreanStockView(frame: .zero)).screen, "하 나나")
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "하 나")
     }
 
     /// '각' 뒤 지우기(각 → 가), 이어서 'ㅏ'. 기본 뷰는 '가가ㅏ'를 보냈다.
@@ -107,13 +120,33 @@ final class TerminalKoreanInputTests: XCTestCase {
         XCTAssertEqual(result.document, "가ㄱ")
     }
 
+    /// 실제 받침 옮김: '각' + 'ㅏ' → 키보드가 '가가'를 한 번에 넣는다.
+    func testRealResyllabificationFromKeyboard() {
+        let steps: [Step] = [
+            .type("ㄱ"), .replace(0, 1), .type("가"), .replace(0, 1), .type("각"), .replace(0, 1), .type("가가"),
+        ]
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "가가")
+    }
+
     /// 겹받침 '굯'(국 + ㅅ) 뒤 'ㅜ'(→ 국수). 기본 뷰는 '구국수'를 보냈다.
     func testCompoundFinalThenVowelTypesOnce() {
         let steps: [Step] = [
             .type("ㄱ"), .replace(0, 1), .type("구"), .replace(0, 1), .type("국"),
             .replace(0, 1), .type("굯"), .replace(0, 1), .type("국수"),
         ]
+        XCTAssertEqual(play(steps, on: KoreanStockView(frame: .zero)).screen, "구국수")
         XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "국수")
+    }
+
+    /// '않는지': '는' 뒤 'ㅈ'이 겹받침 '늕'이 되었다가 'ㅣ'에서 '는지'로 나뉜다. 기본 뷰는 글자를 더 보낸다(실측 '않느는지').
+    func testAnneunji() {
+        let steps: [Step] = [
+            .type("ㅇ"), .replace(0, 1), .type("아"), .replace(0, 1), .type("안"), .replace(0, 1), .type("않"),
+            .type("ㄴ"), .replace(0, 2), .type("않"), .type("느"), .replace(0, 2), .type("않"), .type("는"),
+            .replace(0, 2), .type("않"), .type("늕"), .replace(0, 2), .type("않"), .type("는지"),
+        ]
+        XCTAssertNotEqual(play(steps, on: KoreanStockView(frame: .zero)).screen, "않는지")
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "않는지")
     }
 
     func testTypingKoreanSentenceIsUnchanged() {
@@ -122,6 +155,53 @@ final class TerminalKoreanInputTests: XCTestCase {
             .type("ㄴ"), .replace(1, 2), .type("녀"), .replace(1, 2), .type("녕"),
         ]
         XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "안녕")
+    }
+
+    /// Kitty 키보드 구분 모드(nvim 기본, CSI > 1 u)에서도 글자는 그대로 가므로 같은 수정이 적용된다.
+    func testKittyDisambiguateModeStillFixed() {
+        let view = KoreanHermesView(frame: .zero)
+        view.feed(text: "\u{1b}[>1u")
+        XCTAssertFalse(view.keyboardEnhancementFlags.isEmpty)
+        XCTAssertEqual(play(deleteFinalOfNan, on: view).screen, "가나")
+    }
+
+    // MARK: 실기기 키보드 기록(SwiftTerm #563): 받침은 낱자로 따로 오고, 모음은 [앞 글자+음절]을 고쳐 넣는다
+
+    private let echoPrefix: [Step] = [.type("e"), .type("c"), .type("h"), .type("o"), .type(" ")]
+
+    func testDeviceFinalJamoComposes() {
+        let steps = echoPrefix + [.type("ㅎ"), .replace(4, 6), .type(" "), .type("허"), .type("ㅅ")]
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "echo 헛")
+    }
+
+    func testDeviceFinalMovesToFollowingVowel() {
+        let steps = echoPrefix + [.type("ㅎ"), .replace(4, 6), .type(" "), .type("허"), .type("ㅅ"),
+                                  .replace(4, 6), .type(" "), .type("세")]
+        let result = play(steps, on: KoreanHermesView(frame: .zero))
+        XCTAssertEqual(result.screen, "echo 허세")
+        XCTAssertEqual(result.document, "echo 허세")
+    }
+
+    func testDeviceUng() {
+        let steps: [Step] = [.type("ㅇ"), .replace(0, 1), .type("우"), .type("ㅇ")]
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "웅")
+    }
+
+    func testDeviceHaseyo() {
+        let steps: [Step] = [
+            .type("ㅎ"), .replace(0, 1), .type("하"), .type("ㅅ"), .replace(0, 1), .type("세"),
+            .type("ㅇ"), .replace(0, 2), .type("하"), .type("요"),
+        ]
+        let stock = play(steps, on: KoreanStockView(frame: .zero)).screen
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen, "하세요")
+        XCTAssertEqual(stock, "하세요")
+    }
+
+    /// 겹받침을 낱자로 붙이는 일('달' + 'ㄱ' → '닭')은 SwiftTerm 1.99.3에 없다(1.99.4 #829). 기본 뷰와 같게 둔다.
+    func testDeviceCompoundFinalBehavesLikeStock() {
+        let steps: [Step] = [.type("ㄷ"), .replace(0, 1), .type("다"), .type("ㄹ"), .type("ㄱ")]
+        XCTAssertEqual(play(steps, on: KoreanHermesView(frame: .zero)).screen,
+                       play(steps, on: KoreanStockView(frame: .zero)).screen)
     }
 
     func testAsciiControlAndReturnStillUseTerminalView() {
@@ -161,6 +241,14 @@ final class TerminalKoreanInputTests: XCTestCase {
         // 비운 뒤의 지우기는 지금처럼 터미널에 지우기 키를 보낸다.
         view.deleteBackward()
         XCTAssertEqual(recorder.bytes, [0x7f])
+    }
+
+    func testHardwareKeysThatResetContext() {
+        for key: UIKeyboardHIDUsage in [.keyboardEscape, .keyboardLeftArrow, .keyboardUpArrow, .keyboardTab] {
+            XCTAssertTrue(HermesTerminalView.movesCursorOutsideKeyboard(key))
+        }
+        XCTAssertFalse(HermesTerminalView.movesCursorOutsideKeyboard(.keyboardA))
+        XCTAssertFalse(HermesTerminalView.movesCursorOutsideKeyboard(nil))
     }
 
     func testIsSingleHangul() {
