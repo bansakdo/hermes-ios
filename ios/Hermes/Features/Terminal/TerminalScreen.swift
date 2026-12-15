@@ -146,8 +146,11 @@ struct TerminalScreen: View {
             }
         }
         .sheet(isPresented: $showQuick) {
-            QuickCommandsSheet(onRun: { connection.type($0, execute: true) },
-                               onInsert: { connection.type($0, execute: false, bracketedPaste: controller.isBracketedPasteEnabled) })
+            QuickCommandsSheet(onRun: { controller.resetTextInput(); connection.type($0, execute: true) },
+                               onInsert: {
+                                   controller.resetTextInput()
+                                   connection.type($0, execute: false, bracketedPaste: controller.isBracketedPasteEnabled)
+                               })
         }
         .sheet(isPresented: $showSessions) {
             TerminalSessionsSheet(model: TerminalSessionsModel(host: sessionHost))
@@ -395,7 +398,10 @@ struct TerminalScreen: View {
 
     private func sendPaste(_ plan: TerminalPaste.Plan) {
         let out = TerminalPaste.output(for: plan, bracketed: controller.isBracketedPasteEnabled)
-        if !out.bytes.isEmpty { connection.send(out.bytes) }
+        if !out.bytes.isEmpty {
+            controller.resetTextInput()
+            connection.send(out.bytes)
+        }
         pasteNotice = out.notice
     }
 

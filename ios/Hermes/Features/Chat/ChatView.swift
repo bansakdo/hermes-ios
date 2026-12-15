@@ -972,6 +972,10 @@ struct ChatView: View {
                 }
                 .accessibilityLabel("메시지")
                 .accessibilityIdentifier("composer.input")
+                // 사진을 붙여넣으면 `+`로 고른 것처럼 첨부로 담는다(글은 그대로 글 칸에).
+                .composerImagePaste(room: max(0, maxAttachmentCount - attachments.count - preparingAttachments),
+                                    onPaste: { items in Task { await addPasted(items) } },
+                                    onReject: { _ in store.report("첨부 최대 \(maxAttachmentCount)개") })
             ComposerToolbar(
                 // 준비 중인 첨부도 내용으로 본다: 그동안 통화 버튼이 보내기 자리에 나오지 않게(보내기는 첨부가 준비될 때까지 꺼짐).
                 buttons: ComposerTrailing.buttons(
@@ -989,20 +993,37 @@ struct ChatView: View {
                 AttachButton(count: attachments.count, preparing: $preparingAttachments,
                              onAdd: { if !attachments.appendCapped($0) { store.report("첨부 최대 \(maxAttachmentCount)개") } },
                              onError: { store.report($0) })
-                // 새 대화(아직 chat_id 없음)에는 모델 대신 프로필 칩(프로필을 지원하는 서버만). 기존 대화는 모델 칩.
+                // 새 대화(아직 chat_id 없음)에는 프로필 칩(프로필을 지원하는 서버만, 모델 칩은 아래 chip). 기존 대화는 모델 칩.
                 if isGroup {
                     EmptyView()  // 그룹은 각 프로필의 모델을 쓴다: 모델 칩·통화 버튼이 없다.
                 } else if let chatId {
                     ModelChipButton(chatId: chatId)
                 } else if store.profileChatSupported, !isSecret {
                     ProfileChipButton(selection: $newChatProfile)  // 시크릿은 서버가 시크릿 프로필로 고정한다
-                    if NewChatModel.showsChip(supported: store.profileChatSupported, secret: isSecret) {
-                        NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
-                    }
+                }
+            } chip: {
+                // 새 대화의 모델 칩은 따로 놓는다: 줄이 모자라면 프로필 칩 옆이나 원들 왼쪽 중 넓은 줄로 간다(프로필 칩은 자르지 않는다).
+                if chatId == nil, !isGroup, NewChatModel.showsChip(supported: store.profileChatSupported, secret: isSecret) {
+                    NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
                 }
             }
             .padding(.bottom, 4)
         }
+    }
+
+    /// 붙여넣은 사진을 첨부로 만든다. 만드는 동안 자리표시를 보이고, 실패하면 이유를 알린다(AttachButton과 같은 흐름).
+    private func addPasted(_ items: [(NSItemProvider, ComposerPaste.Action)]) async {
+        preparingAttachments += items.count
+        var drafts: [DraftAttachment] = []
+        for (provider, action) in items {
+            switch await ComposerPaste.load(provider, action: action) {
+            case .attach(let draft): drafts.append(draft)
+            case .failed(let message): store.report(message)
+            case .ignore: break
+            }
+        }
+        preparingAttachments -= items.count
+        if !drafts.isEmpty, !attachments.appendCapped(drafts) { store.report("첨부 최대 \(maxAttachmentCount)개") }
     }
 
     private var composerPrompt: String {

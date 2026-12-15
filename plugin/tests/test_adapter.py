@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -1437,9 +1438,244 @@ class SettingsTest(AdapterTestBase):
                          ["/model m --provider openrouter --session", "/reasoning low", "둘"])
         self.assertIn(self.chat, self.adapter._settings_synced)
 
+    async def test_reset_command_reapplies_stored_settings_before_the_next_message(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, "high")
+        commands = ["/model model-a --provider provider-a --session", "/reasoning high"]
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        for text, cid in (("/reset", "c2"), ("둘", "c3"), ("셋", "c4")):
+            await _submit(self.adapter, self.chat, text, cid)
+        # core's /reset opens a session on the profile default: the stored choice goes in again, once
+        self.assertEqual([e.text for e in self.handled], [*commands, "하나", "/reset", *commands, "둘", "셋"])
+
+    async def test_new_command_alias_and_bot_suffix_count_as_a_new_session(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        for text, cid in (("하나", "c1"), ("/NEW@bot", "c2"), ("둘", "c3")):
+            await _submit(self.adapter, self.chat, text, cid)
+        self.assertEqual([e.text for e in self.handled][-2:], ["/model model-a --provider provider-a --session", "둘"])
+
+    async def test_reset_without_stored_settings_sends_nothing_extra(self):
+        for text, cid in (("하나", "c1"), ("/reset", "c2"), ("둘", "c3")):
+            await _submit(self.adapter, self.chat, text, cid)
+        self.assertEqual([e.text for e in self.handled], ["하나", "/reset", "둘"])
+
+    def _fake_core(self):
+        """Core's route entry (session id, persisted /model override) and in-memory reasoning override for the chat,
+        set by the plugin's own commands as core would."""
+        core = SimpleNamespace(sid="session-1", model=None, reasoning=None)
+        runner = SimpleNamespace(
+            _profile_name_for_source=lambda *args, **kwargs: None,
+            session_store=SimpleNamespace(peek_session_id=lambda key: core.sid if key == self.key else None,
+                                          get_model_override=lambda key: core.model if key == self.key else None),
+            _peek_session_state=lambda key: SimpleNamespace(
+                conversation=SimpleNamespace(reasoning_override=core.reasoning)) if key == self.key else None)
+        self.adapter.gateway_runner = runner
+
+        async def handle(event):
+            self.handled.append(event)
+            if event.get_command() == "model":
+                core.model = {"model": event.get_command_args().split()[0]}
+            elif event.get_command() == "reasoning":
+                core.reasoning = {"effort": event.get_command_args()}
+
+        self.adapter.handle_message = handle
+        return core
+
+    def _boundary(self, core, sid):
+        """A conversation boundary core made on its own (/resume, a suspended or compression-exhausted route)."""
+        core.sid, core.model, core.reasoning = sid, None, None
+
+    async def test_core_session_boundary_reapplies_stored_settings_once(self):
+        core = self._fake_core()
+        self._set({"provider": "provider-b", "id": "model-b"}, "low")
+        commands = ["/model model-b --provider provider-b --session", "/reasoning low"]
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        await _submit(self.adapter, self.chat, "둘", "c2")  # same session: nothing again
+        self._boundary(core, "session-2")
+        await _submit(self.adapter, self.chat, "셋", "c3")
+        await _submit(self.adapter, self.chat, "넷", "c4")
+        self.assertEqual([e.text for e in self.handled], [*commands, "하나", "둘", *commands, "셋", "넷"])
+
+    async def test_compression_rotation_keeps_settings_and_sends_nothing(self):
+        core = self._fake_core()
+        self._set({"provider": "provider-b", "id": "model-b"}, "low")
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        core.sid = "session-1-compressed"  # new id, same conversation: core kept both overrides
+        await _submit(self.adapter, self.chat, "둘", "c2")
+        self.assertEqual([e.text for e in self.handled][-2:], ["하나", "둘"])
+        core.reasoning = None  # only the reasoning level is gone: only it goes in again
+        core.sid = "session-1-compressed-2"
+        await _submit(self.adapter, self.chat, "셋", "c3")
+        self.assertEqual([e.text for e in self.handled][-2:], ["/reasoning low", "셋"])
+
+    async def test_resume_resends_only_when_core_switched_the_conversation(self):
+        core = self._fake_core()
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        command = "/model model-a --provider provider-a --session"
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        await _submit(self.adapter, self.chat, "/resume", "c2")  # bare /resume only lists sessions
+        await _submit(self.adapter, self.chat, "둘", "c3")
+        await _submit(self.adapter, self.chat, "/resume older", "c4")
+        self._boundary(core, "session-0")  # what core's /resume did
+        await _submit(self.adapter, self.chat, "셋", "c5")
+        self.assertEqual([e.text for e in self.handled],
+                         [command, "하나", "/resume", "둘", "/resume older", command, "셋"])
+
+    async def test_only_new_and_its_alias_count_as_a_reset(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        command = "/model model-a --provider provider-a --session"
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        await _submit(self.adapter, self.chat, "/newline", "c2")  # another word, not /new
+        await _submit(self.adapter, self.chat, "둘", "c3")
+        await _submit(self.adapter, self.chat, "  /reset", "c4")  # core reads it as /reset too
+        await _submit(self.adapter, self.chat, "셋", "c5")
+        texts = [e.text for e in self.handled]
+        self.assertEqual(texts.count(command), 2)
+        self.assertEqual(texts[-2:], [command, "셋"])
+        self.assertEqual(texts[2:4], ["/newline", "둘"])
+
+    async def test_unreadable_core_session_warns_once_per_chat(self):
+        def broken(key):
+            raise RuntimeError("store")
+
+        self.adapter.gateway_runner = SimpleNamespace(_profile_name_for_source=lambda *args, **kwargs: None,
+                                                      session_store=SimpleNamespace(peek_session_id=broken))
+        with self.assertLogs("hermes_app.adapter", "WARNING") as logs:
+            for i in range(3):
+                await _submit(self.adapter, self.chat, f"m{i}", f"c{i}")
+        self.assertEqual(sum("core session of a chat unresolved" in line for line in logs.output), 1)
+
+    async def test_deleting_a_chat_forgets_its_settings_bookkeeping(self):
+        self._fake_core()
+        self._set({"provider": "provider-a", "id": "model-a"}, None)
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        self.assertIn(self.chat, self.adapter._settings_session)
+        await self.adapter.purge_conversation(self.chat)
+        self.assertNotIn(self.chat, self.adapter._settings_session)
+        self.assertNotIn(self.chat, self.adapter._settings_synced)
+
+    async def test_gateway_restart_reapplies_stored_settings(self):
+        self._set({"provider": "provider-a", "id": "model-a"}, "low")
+        await _submit(self.adapter, self.chat, "하나", "c1")
+        restarted = HermesAppAdapter(PlatformConfig(enabled=True, extra={}), store=self.store, hub=self.hub)
+        restarted.catalog = FakeCatalog()
+        handled = []
+
+        async def handle(event):
+            handled.append(event)
+
+        restarted.handle_message = handle
+        await _submit(restarted, self.chat, "둘", "c2")
+        await _submit(restarted, self.chat, "셋", "c3")
+        self.assertEqual([e.text for e in handled],
+                         ["/model model-a --provider provider-a --session", "/reasoning low", "둘", "셋"])
+
     async def test_default_chat_sends_nothing_extra_on_first_dispatch(self):
         await _submit(self.adapter, self.chat, "안녕", "c1")
         self.assertEqual([e.text for e in self.handled], ["안녕"])
+
+
+class _StoreBackedCore:
+    """Core's route store for real (gateway/session.py ``SessionStore`` in a temp dir, state.db pinned off) under the
+    parts of core a chat's model goes through, following core's code: ``/model --session`` creates the route before it
+    persists the override (slash_commands_model.py ``_record_model_switch``) and keeps it in the conversation scope;
+    ``/new`` / ``/reset`` clears that scope and replaces the route (slash_commands_session.py, session.py
+    ``reset_session``); a turn uses the in-memory override, else the persisted one (run_agent_cache.py
+    ``_rehydrate_session_model_override``), else the default. ``turns`` records the model each message ran on."""
+
+    DEFAULT = "default-model"
+
+    def __init__(self, sessions_dir: pathlib.Path):
+        from gateway.config import GatewayConfig
+        from gateway.session import SessionStore
+        self.session_store = SessionStore(sessions_dir, GatewayConfig())
+        self.session_store._db = None  # never the live state.db
+        self.memory: dict[str, dict] = {}  # session key -> conversation scope: model / reasoning overrides
+        self.turns: list[str] = []
+
+    def _profile_name_for_source(self, *args, **kwargs):
+        return None
+
+    def _peek_session_state(self, key):
+        scope = self.memory.get(key)
+        return None if scope is None else SimpleNamespace(
+            conversation=SimpleNamespace(reasoning_override=scope.get("reasoning")))
+
+    def restart(self):
+        self.memory.clear()
+
+    async def handle(self, event):
+        store = self.session_store
+        key = store._generate_session_key(event.source)
+        command = event.get_command()
+        if command == "model":
+            model, _, rest = event.get_command_args().partition(" --provider ")
+            override = {"model": model, "provider": rest.split()[0]}
+            store.get_or_create_session(event.source)
+            store.set_model_override(key, override)
+            self.memory.setdefault(key, {})["model"] = override
+        elif command == "reasoning":
+            self.memory.setdefault(key, {})["reasoning"] = {"effort": event.get_command_args()}
+        elif command in ("new", "reset"):
+            self.memory.pop(key, None)
+            if store.reset_session(key) is None:
+                store.get_or_create_session(event.source, force_new=True)
+        else:
+            store.get_or_create_session(event.source)
+            override = self.memory.get(key, {}).get("model") or store.get_model_override(key)
+            if override is not None:
+                self.memory.setdefault(key, {})["model"] = override
+            self.turns.append(override["model"] if override else self.DEFAULT)
+
+
+class SettingsCoreStoreTest(AdapterTestBase):
+    """A new chat's chosen model against core's real route store: every message runs on it, also after a reset."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.adapter.QUEUE_POLL_FAST = self.adapter.QUEUE_POLL_SLOW = 0.005
+        self.adapter.QUEUE_START_TIMEOUT = 0.02
+        self.adapter.catalog = FakeCatalog()
+        home = pathlib.Path(self._tmp.name) / "home"
+        patcher = mock.patch.dict("os.environ", {"HERMES_HOME": str(home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.core = _StoreBackedCore(home / "sessions")
+        self.adapter.gateway_runner = self.core
+
+        async def handle(event):
+            self.handled.append(event)
+            await self.core.handle(event)
+
+        self.adapter.handle_message = handle
+        self.addAsyncCleanup(self.adapter.disconnect)
+        # What POST /messages does for a new chat with a chosen model (server.py post_message).
+        self.store.set_settings(self.chat, model={"provider": "provider-a", "id": "model-a"}, reasoning="high")
+        self.adapter.apply_settings(self.chat)
+
+    async def _send(self, *texts):
+        for i, text in enumerate(texts):
+            await _submit(self.adapter, self.chat, text, f"{text}-{len(self.handled)}-{i}")
+            for _ in range(40):  # the first message queues behind /model and /reasoning
+                if self.store.next_queued(self.chat) is None and not self.adapter._chat_busy(self.chat):
+                    break
+                await asyncio.sleep(0.01)
+
+    async def test_first_message_and_the_rest_run_on_the_chosen_model(self):
+        await self._send("하나", "둘")
+        self.assertEqual(self.core.turns, ["model-a", "model-a"])
+        key = self.adapter._source_session_key(self.adapter._source_for(self.chat))
+        self.assertEqual(self.core.session_store.get_model_override(key)["model"], "model-a")
+
+    async def test_a_typed_reset_keeps_the_chosen_model(self):
+        await self._send("하나", "/reset", "둘", "셋")
+        self.assertEqual(self.core.turns, ["model-a"] * 3)
+        self.assertEqual([e.text for e in self.handled].count("/model model-a --provider provider-a --session"), 2)
+
+    async def test_a_gateway_restart_keeps_the_chosen_model(self):
+        await self._send("하나")
+        self.core.restart()
+        await self._send("둘")
+        self.assertEqual(self.core.turns, ["model-a", "model-a"])
 
 
 class FakeCatalog:
@@ -2779,6 +3015,45 @@ class TitleWatchTest(AdapterTestBase):
         if task is not None:
             await asyncio.wait_for(task, 2)
         return [e for e in _drain(self.q) if e["type"] == "conversation.title"]
+
+    async def turn_start(self, chat_id: str) -> None:
+        event = MessageEvent(text="y", source=self.adapter._source_for(chat_id))
+        await self.adapter.on_processing_start(event)
+
+    async def test_title_landing_mid_turn_is_told_before_the_turn_ends(self):
+        # Core writes its summary title in the turn's first seconds, while a tool-heavy turn can run for minutes.
+        await self.turn_start(self.auto)
+        await asyncio.sleep(0.02)
+        self.core_title(self.auto, "요약 제목")
+        await asyncio.sleep(0.1)  # the turn is still running
+        self.assertEqual([e["data"]["title"] for e in _drain(self.q) if e["type"] == "conversation.title"], ["요약 제목"])
+        self.assertEqual(self.store.get_conversation(self.auto)["title"], "요약 제목")
+
+    async def test_turn_start_and_end_keep_one_watch_and_tell_once(self):
+        await self.turn_start(self.auto)
+        started = self.adapter._title_tasks[self.auto]
+        await self.turn_end(self.auto)
+        await asyncio.sleep(0)
+        self.assertTrue(started.cancelled())
+        self.assertIsNot(self.adapter._title_tasks[self.auto], started)
+        self.assertEqual(len(self.adapter._title_tasks), 1)
+        self.core_title(self.auto, "요약 제목")
+        self.assertEqual([e["data"]["title"] for e in await self.finished(self.auto)], ["요약 제목"])
+        self.assertNotIn(self.auto, self.adapter._title_tasks)
+        # Found during the turn: the end's watch tells nothing again.
+        await self.turn_start(self.auto)
+        await asyncio.sleep(0.1)
+        await self.turn_end(self.auto)
+        self.assertEqual(await self.finished(self.auto), [])
+        self.assertEqual(self.adapter._title_tasks, {})
+
+    async def test_turn_start_starts_no_watch_for_manual_secret_or_lane(self):
+        from hermes_app.group_runner import LANE_SEP
+        manual = self.store.create_conversation("직접 지은 이름")["chat_id"]
+        secret = self.adapter.create_secret_conversation()["chat_id"]
+        for chat in (manual, secret, f"{self.auto}{LANE_SEP}p"):
+            await self.turn_start(chat)
+        self.assertEqual(self.adapter._title_tasks, {})
 
     async def test_title_that_lands_is_told_once(self):
         await self.turn_end(self.auto)

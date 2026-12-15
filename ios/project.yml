@@ -28,7 +28,7 @@ packages:
     exactVersion: 2.105.0
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
-    exactVersion: 1.99.3
+    exactVersion: 1.99.5
 targets:
   Hermes:
     type: application
