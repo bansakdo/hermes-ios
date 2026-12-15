@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Hermes core the plugin is tested against (tag v1.0.0).
+  HERMES_REF: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+
+jobs:
+  plugin:
+    name: Plugin tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check out Hermes core
+        uses: actions/checkout@v7
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ env.HERMES_REF }}
+          path: hermes-agent
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      # setup-uv publishes no floating major tag, so pin the v10.4.2 commit.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: hermes-agent/uv.lock
+
+      # The core's uv.lock carries overrides (e.g. Pillow) that plain pip cannot resolve.
+      - name: Install Hermes core dependencies
+        working-directory: hermes-agent
+        run: uv sync --frozen --no-dev --python "$(command -v python3)"
+
+      - name: Run plugin tests
+        env:
+          HERMES_SRC: ${{ github.workspace }}/hermes-agent
+          HPY: ${{ github.workspace }}/hermes-agent/.venv/bin/python
+        run: |
+          "$HPY" --version
+          scripts/test-plugin.sh
+
+  ios:
+    name: iOS unit tests
+    # Newest hosted image: macOS with Xcode 27 (the app targets iOS 26+, developed on Xcode 27).
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes available
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        working-directory: ios
+        run: |
+          # No signing team and no default server URL in CI.
+          sed -e 's/^DEVELOPMENT_TEAM = .*/DEVELOPMENT_TEAM =/' \
+              -e 's/^HERMES_DEFAULT_SERVER_URL = .*/HERMES_DEFAULT_SERVER_URL =/' \
+              Config/Local.xcconfig.example > Config/Local.xcconfig
+          xcodegen generate
+
+      - name: Cache Swift packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/DerivedData/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('ios/project.yml') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Pick a simulator
+        id: sim
+        run: |
+          # Newest standard iOS runtime (skip device-specific ones such as iOS-27-2-iPhone19-4),
+          # preferring a plain "iPhone NN" model.
+          udid="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          best = None
+          for runtime, items in json.load(sys.stdin)["devices"].items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)$", runtime)
+              if not m:
+                  continue
+              for d in items:
+                  if not d["name"].startswith("iPhone"):
+                      continue
+                  plain = re.fullmatch(r"iPhone \d+", d["name"]) is not None
+                  key = (int(m[1]), int(m[2]), plain, d["name"])
+                  if best is None or key > best[0]:
+                      best = (key, d["udid"])
+          if best is None:
+              sys.exit("no iPhone simulator")
+          print(best[1])
+          print("simulator:", best[0], file=sys.stderr)
+          ')"
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+
+      # Signing stays on (ad-hoc, no team): Keychain calls in the simulator fail with
+      # errSecMissingEntitlement (-34018) when the test host is unsigned.
+      - name: Run unit tests
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project Hermes.xcodeproj -scheme Hermes \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -only-testing:HermesTests \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -resultBundlePath "$RUNNER_TEMP/HermesTests.xcresult" \
+            -skipPackagePluginValidation \
+            DEVELOPMENT_TEAM= CODE_SIGN_IDENTITY=-
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: HermesTests.xcresult
+          path: ${{ runner.temp }}/HermesTests.xcresult
+          if-no-files-found: ignore
