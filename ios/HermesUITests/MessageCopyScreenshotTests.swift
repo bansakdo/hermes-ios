@@ -79,8 +79,7 @@ final class MessageCopyScreenshotTests: XCTestCase {
         question.press(forDuration: 1.2)
         XCTAssertTrue(menu("복사", "doc.on.doc").waitForExistence(timeout: 5))
         menu("복사", "doc.on.doc").tap()
-        // 알림은 2초만 보인다: 메뉴가 닫히는 애니메이션을 기다린 뒤 한 번만 본다.
-        let notice = app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label == %@", "chat.focusNotice", "복사됨"))
-        XCTAssertGreaterThan(notice.count, 0, "복사 뒤 `복사됨` 알림")
+        let notice = app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label == %@", "chat.focusNotice", "복사됨")).firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 3), "복사 뒤 `복사됨` 알림(2초 보임)")
     }
 }

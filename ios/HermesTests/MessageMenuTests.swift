@@ -54,4 +54,27 @@ final class MessageMenuTests: XCTestCase {
         let text = MessageSelectionText.attributed(message(.user, "**그대로** 보여 줘\n둘째 줄"))
         XCTAssertEqual(text.string, "**그대로** 보여 줘\n둘째 줄")
     }
+
+    func testSelectionTextIndentsNestedListsOnce() {
+        let md = "- 바깥\n  - 안쪽 하나\n  - 안쪽 둘\n- 다음"
+        let text = MessageSelectionText.attributed(markdown: md).string
+        XCTAssertEqual(text, "• 바깥\n   • 안쪽 하나\n   • 안쪽 둘\n• 다음")
+    }
+
+    func testSelectionTextWritesCitationsAsBracketedNumbers() {
+        let md = "설치 방법이 있습니다 ([github.com](https://github.com/a/b)). 끝"
+        let text = MessageSelectionText.attributed(markdown: md)
+        XCTAssertEqual(text.string, "설치 방법이 있습니다 [1]. 끝")
+        let at = (text.string as NSString).range(of: "[1]").location
+        XCTAssertNil(text.attribute(.link, at: at, effectiveRange: nil), "출처 번호는 링크가 아니다")
+    }
+
+    func testCopyPutsOnlyPlainTextOfSelection() {
+        let view = PlainCopyTextView()
+        view.attributedText = MessageSelectionText.attributed(markdown: "**굵은** 글과 나머지", color: .white)
+        view.selectedRange = NSRange(location: 0, length: 5)
+        view.copy(nil)
+        XCTAssertEqual(UIPasteboard.general.string, "굵은 글과")
+        XCTAssertEqual(UIPasteboard.general.types, ["public.utf8-plain-text"], "RTF(글자색·글꼴) 없이 평문만")
+    }
 }

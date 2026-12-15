@@ -104,7 +104,8 @@ enum MessageSelectionText {
 
     static func attributed(markdown: String, fonts: Fonts = Fonts(), color: UIColor = .label) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        let blocks = MarkdownBlocks.parse(markdown)
+        // 답 화면과 같이 출처 묶음을 번호 링크(hermes-cite)로 바꾼 뒤 파싱한다(번호는 inline에서 ` [1]`로 쓴다).
+        let blocks = AnswerContent(markdown: markdown).blocks
         for (index, block) in blocks.enumerated() {
             if index > 0 { out.append(NSAttributedString(string: "\n\n", attributes: [.font: fonts.body])) }
             append(block, indent: "", to: out, fonts: fonts, color: color)
@@ -130,7 +131,10 @@ enum MessageSelectionText {
                 if i > 0 { plain("\n") }
                 plain(indent + (ordered ? "\(start + i). " : "• "))
                 for (j, child) in item.enumerated() {
-                    if j > 0 { plain("\n" + indent + "   ") }
+                    // 안쪽 목록은 줄마다 제 들여쓰기·기호를 쓰므로 줄만 바꾼다. 그 밖의 이어지는 블록은 글머리 너비만큼 민다.
+                    if j > 0 {
+                        if case .list = child { plain("\n") } else { plain("\n" + indent + "   ") }
+                    }
                     append(child, indent: indent + "   ", to: out, fonts: fonts, color: color)
                 }
             }
@@ -150,11 +154,15 @@ enum MessageSelectionText {
         }
     }
 
-    /// 굵게·기울임·코드·링크만 옮긴다.
+    /// 굵게·기울임·코드·링크만 옮긴다. 출처 번호(위첨자)는 앞 낱말에 붙지 않게 ` [1]`로 쓴다.
     private static func inline(_ text: AttributedString, base: UIFont, fonts: Fonts, color: UIColor) -> NSAttributedString {
         let out = NSMutableAttributedString()
         for run in text.runs {
             let piece = String(text[run.range].characters)
+            if run.link?.scheme == Citations.scheme {
+                out.append(NSAttributedString(string: " [\(piece)]", attributes: [.font: base, .foregroundColor: color]))
+                continue
+            }
             var font = base
             let intent = run.inlinePresentationIntent ?? []
             if intent.contains(.code) { font = fonts.code }
@@ -176,13 +184,19 @@ enum MessageSelectionText {
 }
 
 /// 메시지 글 일부를 골라 복사하는 시트. 위쪽 막대는 ✕ 닫기만.
+/// 서식 글은 시트가 열릴 때 한 번만 만든다(body가 다시 계산될 때마다 마크다운을 파싱하지 않게).
 struct MessageTextSheet: View {
     let message: ChatMessage
     @Environment(\.dismiss) private var dismiss
+    @State private var text: NSAttributedString?
+
+    /// 글이 바뀌었는지 보는 값(전체 글 비교 대신).
+    private var key: String { "\(message.id)|\(message.updatedAt)|\(message.content.utf16.count)" }
 
     var body: some View {
         NavigationStack {
-            SelectableTextView(text: MessageSelectionText.attributed(message, color: Theme.dynamicUIColor(.text)))
+            SelectableTextView(key: key, text: text ?? NSAttributedString())
+                .task(id: key) { text = MessageSelectionText.attributed(message, color: Theme.dynamicUIColor(.text)) }
                 .accessibilityIdentifier("message.selectableText")
                 .background(Theme.bg)
                 .navigationTitle("텍스트 선택")
@@ -192,12 +206,17 @@ struct MessageTextSheet: View {
     }
 }
 
-/// 편집 불가·선택 가능한 UITextView. 열리면 손잡이 없이 바로 끌어 고를 수 있고, 링크는 눌러 연다.
+/// 편집 불가·선택 가능한 UITextView. 길게 누르거나 두 번 눌러 고른 뒤 손잡이로 범위를 넓히고, 링크는 눌러 연다.
 private struct SelectableTextView: UIViewRepresentable {
+    /// 글이 바뀌었는지 보는 값. 같으면 attributedText를 다시 넣지 않는다(선택이 풀리지 않게, 큰 글 비교 비용 없이).
+    let key: String
     let text: NSAttributedString
 
+    final class Coordinator { var key: String? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = PlainCopyTextView()
         view.isEditable = false
         view.isSelectable = true
         view.backgroundColor = .clear
@@ -205,11 +224,21 @@ private struct SelectableTextView: UIViewRepresentable {
         view.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 24, right: 16)
         view.alwaysBounceVertical = true
         view.linkTextAttributes = [.foregroundColor: Theme.dynamicUIColor(.accent), .underlineStyle: NSUnderlineStyle.single.rawValue]
-        view.attributedText = text
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        if view.attributedText != text { view.attributedText = text }
+        // 서식 글이 준비되기 전(시트 첫 프레임)에는 넣지 않는다. 메뉴는 빈 글에 없으므로 준비된 글은 비어 있지 않다.
+        guard text.length > 0, context.coordinator.key != key else { return }
+        view.attributedText = text
+        context.coordinator.key = key
+    }
+}
+
+/// 고른 글을 평문으로만 복사하는 UITextView. 기본 복사는 RTF(다크 모드 글자색·글꼴)까지 넣어, 다른 앱에 붙이면 색이 따라간다.
+final class PlainCopyTextView: UITextView {
+    override func copy(_ sender: Any?) {
+        guard let range = Range(selectedRange, in: text), !range.isEmpty else { return }
+        UIPasteboard.general.string = String(text[range])
     }
 }
