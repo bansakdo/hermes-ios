@@ -1830,7 +1830,8 @@ class HermesAppAdapter(BasePlatformAdapter):
     QUEUE_FAST_WINDOW = 10.0  # how long the fast poll lasts before falling back to QUEUE_POLL_SLOW
     QUEUE_POLL_SLOW = 1.0
     QUEUE_START_TIMEOUT = 2.0  # after a hand-off, how long to wait for core to register the turn
-    # Seconds after a turn's end to look for core's summary title (core waits up to 10 s for its own titles).
+    # Seconds after a turn's start and again after its end to look for core's summary title (core writes it in the
+    # turn's first seconds; a self-hosted title route waits for the turn's model request).
     TITLE_CHECK_DELAYS: tuple[float, ...] = (1, 3, 6, 12, 25)
     # Longest a chat's first reply push waits for that summary title (core's own wait of 10 s plus slack; a check runs
     # at this point); then it goes as is.
@@ -1845,6 +1846,11 @@ class HermesAppAdapter(BasePlatformAdapter):
             self._turn_open.add(chat_id)
             self._turn_started_at[chat_id] = _now()
             self.group_runner.on_turn_start(event)  # a group lane's hand-off really runs
+            if LANE_SEP not in chat_id and self._auto_title_target(chat_id) is not None:
+                # Core writes its summary title in the turn's first seconds (title_generator.maybe_auto_title runs at
+                # turn start): look for it now, not only after a turn that may run for minutes. The turn's end
+                # replaces this watch (one per chat).
+                self._watch_title(chat_id)
 
     async def on_processing_complete(self, event, outcome) -> None:
         """Core's turn-finished hook (also after /stop). It fires before the session guard is released, so it

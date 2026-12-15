@@ -2780,6 +2780,45 @@ class TitleWatchTest(AdapterTestBase):
             await asyncio.wait_for(task, 2)
         return [e for e in _drain(self.q) if e["type"] == "conversation.title"]
 
+    async def turn_start(self, chat_id: str) -> None:
+        event = MessageEvent(text="y", source=self.adapter._source_for(chat_id))
+        await self.adapter.on_processing_start(event)
+
+    async def test_title_landing_mid_turn_is_told_before_the_turn_ends(self):
+        # Core writes its summary title in the turn's first seconds, while a tool-heavy turn can run for minutes.
+        await self.turn_start(self.auto)
+        await asyncio.sleep(0.02)
+        self.core_title(self.auto, "요약 제목")
+        await asyncio.sleep(0.1)  # the turn is still running
+        self.assertEqual([e["data"]["title"] for e in _drain(self.q) if e["type"] == "conversation.title"], ["요약 제목"])
+        self.assertEqual(self.store.get_conversation(self.auto)["title"], "요약 제목")
+
+    async def test_turn_start_and_end_keep_one_watch_and_tell_once(self):
+        await self.turn_start(self.auto)
+        started = self.adapter._title_tasks[self.auto]
+        await self.turn_end(self.auto)
+        await asyncio.sleep(0)
+        self.assertTrue(started.cancelled())
+        self.assertIsNot(self.adapter._title_tasks[self.auto], started)
+        self.assertEqual(len(self.adapter._title_tasks), 1)
+        self.core_title(self.auto, "요약 제목")
+        self.assertEqual([e["data"]["title"] for e in await self.finished(self.auto)], ["요약 제목"])
+        self.assertNotIn(self.auto, self.adapter._title_tasks)
+        # Found during the turn: the end's watch tells nothing again.
+        await self.turn_start(self.auto)
+        await asyncio.sleep(0.1)
+        await self.turn_end(self.auto)
+        self.assertEqual(await self.finished(self.auto), [])
+        self.assertEqual(self.adapter._title_tasks, {})
+
+    async def test_turn_start_starts_no_watch_for_manual_secret_or_lane(self):
+        from hermes_app.group_runner import LANE_SEP
+        manual = self.store.create_conversation("직접 지은 이름")["chat_id"]
+        secret = self.adapter.create_secret_conversation()["chat_id"]
+        for chat in (manual, secret, f"{self.auto}{LANE_SEP}p"):
+            await self.turn_start(chat)
+        self.assertEqual(self.adapter._title_tasks, {})
+
     async def test_title_that_lands_is_told_once(self):
         await self.turn_end(self.auto)
         await asyncio.sleep(0.02)  # the first check found nothing yet
