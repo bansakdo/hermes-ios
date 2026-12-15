@@ -13,6 +13,9 @@ struct ToolRun: Equatable {
     var live = false
     /// 그룹 대화에서 이 도구들을 쓴 멤버(그 밖에는 nil).
     var author: String?
+    /// 진행 중인 턴의 활동 줄이면 그 턴을 여는 질문 id(TurnGrouping.liveRun). 목록 칸 id가 턴이 끝난 뒤의 턴 묶음 줄과
+    /// 같아(`activity:` + 질문 id) 끝날 때 줄이 빠졌다 들어오지 않고 내용만 바뀐다. 첫 도구 전에는 도구가 없다(`생각 중`).
+    var turnId: String?
 
     var toolCount: Int { messages.count }
     var failedCount: Int { messages.filter { $0.tool?.status == "failed" }.count }
@@ -175,6 +178,7 @@ enum ToolActivity {
 
     /// `도구 N개` · `실패 M`(warn, 0이면 뺌) · `중단 S`(끝난 묶음에 도는 중으로 남은 도구) · `승인 대기 K`(0이면 뺌).
     static func summaryParts(_ run: ToolRun) -> [TurnActivitySummary.Part] {
+        guard run.toolCount > 0 else { return [] }  // 첫 도구 전의 활동 줄(`생각 중`)
         var parts = [TurnActivitySummary.Part(text: "도구 \(run.toolCount)개")]
         if run.failedCount > 0 { parts.append(TurnActivitySummary.Part(text: "실패 \(run.failedCount)", isWarning: true)) }
         if run.stuckCount > 0 { parts.append(TurnActivitySummary.Part(text: "중단 \(run.stuckCount)")) }

@@ -198,7 +198,7 @@ struct ChatView: View {
     private var listItems: [ChatListItem] {
         // 그룹은 작성자가 여럿이라 한 턴으로 접지 않는다: 진행자·멤버의 줄이 모두 보인다.
         let turns = isGroup ? items.map { ChatListItem.message($0, hideReasoning: false) }
-            : TurnGrouping.items(messages: items, answering: turnAnswering, live: liveFold)
+            : TurnGrouping.items(messages: items, answering: turnAnswering, waiting: turnWaiting, live: liveFold)
         let typing = chatId.map { store.showsTyping($0) } ?? false
         // 그룹은 요청이 진행 중이면(멤버가 도구 사이에서 일하는 동안) 답변 중이다.
         let groupActive = isGroup && GroupPresentation.isActive(groupInfo)
@@ -210,7 +210,12 @@ struct ChatView: View {
         chatId.map { !store.hasNewer($0) && store.isAnswering($0, ignoringLocal: true) } ?? false
     }
 
-    private var lastTurn: TurnGrouping.LastTurn? { TurnGrouping.lastTurn(messages: items, answering: turnAnswering) }
+    /// 서버가 지금 이 대화의 턴을 처리 중이라고 알린다(입력 중 틱·열린 턴). 첫 도구 전 `생각 중` 줄은 이때만 보인다.
+    private var turnWaiting: Bool { chatId.map { store.showsTyping($0) || store.isTurnOpen($0) } ?? false }
+
+    private var lastTurn: TurnGrouping.LastTurn? {
+        TurnGrouping.lastTurn(messages: items, answering: turnAnswering, waiting: turnWaiting)
+    }
 
     /// 접기 애니메이션 길이. 이만큼 지난 뒤 최종 답변을 보인다(그동안 온 글은 스토어에 쌓여 있다).
     private static let foldDuration: Double = 0.35

@@ -62,6 +62,10 @@ final class ChatStore {
     private(set) var messages: [String: [ChatMessage]] = [:]
     private(set) var connection: ConnectionState = .connecting
     private(set) var typingChatIds: Set<String> = []
+    /// 턴이 열려 있는 대화: 입력 중 이벤트가 왔고 아직 끝 이벤트(typing.stopped)·멈춤 줄·시간 초과가 없다. 입력 중 표시
+    /// (typingChatIds)와 달리 답 메시지가 와도 닫지 않는다: 도구 사이의 중간 답이 끝날 때마다 답변 중이 잠깐 꺼져 진행 중
+    /// 활동 줄이 접혔다 펼쳐지는 깜빡임을 막는다. 답변 중 판단(isAnswering)에만 쓴다.
+    private(set) var openTurnChatIds: Set<String> = []
     /// 창 위로 더 오래된 기록이 남아 있을 수 있는 대화(windows[id].hasOlder를 화면이 관찰하도록 비춘다).
     private(set) var olderAvailable: Set<String> = []
     /// 창 아래로 더 새 메시지가 있는 대화: 최신에 붙지 않은 창(windows[id].hasNewer).
@@ -153,6 +157,9 @@ final class ChatStore {
     @ObservationIgnored private var fileTasks: [String: Task<URL?, Never>] = [:]
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var typingTimers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var openTurnTimers: [String: Task<Void, Never>] = [:]
+    /// 입력 중·열린 턴 타이머가 기다리는 방법(테스트가 시계 대신 바꿔 넣는다).
+    @ObservationIgnored var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// 대화별로 이 기기가 답변 끝(최종 답·멈춤 줄)을 마지막으로 받은 때. 그보다 먼저 시작한 목록 요청의
     /// answering=true는 낡은 것이다(refresh).
     @ObservationIgnored private var answeringEndedAt: [String: ContinuousClock.Instant] = [:]
@@ -202,7 +209,7 @@ final class ChatStore {
         // 메시지도 맞게 센다) `답변 중단됨` 줄이 왔으면 그 턴은 끝났다. 서버 표시·입력 중 표시보다 앞선다.
         if let last, last.role == .user, !last.isLocal, stoppedAfter(last.updatedAt, in: chatId) { return false }
         if conversations.first(where: { $0.chatId == chatId })?.answering == true { return true }
-        if typingChatIds.contains(chatId) { return true }
+        if typingChatIds.contains(chatId) || openTurnChatIds.contains(chatId) { return true }
         guard let last else { return false }
         // 스트리밍 행은 마지막 갱신이 오래되면(스트림이 끊긴 것) 더는 답변 중이 아니다.
         func fresh(_ stamp: String) -> Bool {
@@ -1392,7 +1399,9 @@ final class ChatStore {
         case .messageCreated, .messageUpdated, .messageDeleted, .typing:
             break  // 지운 대화
         case .typingStopped(let chatId):
-            stopTyping(chatId)  // 8초 타이머는 이 이벤트를 놓쳤을 때(끊김, 예전 플러그인)만 쓰인다.
+            // 8초 타이머는 이 이벤트를 놓쳤을 때(끊김, 예전 플러그인)만 쓰인다. 코어는 턴 중간에도 한 번 보낸다(실서버에서는
+            // 질문 직후, 답이 나오기 전): 아직 답이 하나도 없으면 입력 중 표시만 내리고 턴은 다음 틱까지 열어 둔다.
+            if awaitsFirstAnswer(chatId) { hideTyping(chatId) } else { stopTyping(chatId) }
             onChatChange?(.typingStopped(chatId: chatId))
         case .conversationUpdated(let chatId, let settings) where !deletedChatIds.contains(chatId):
             chatSettings[chatId] = settings
@@ -1477,7 +1486,13 @@ final class ChatStore {
         if !secretChatIds.contains(m.chatId), !touchConversation(with: m, created: created), created { Task { await refresh() } }
         // 프로필을 쓸 수 없어 전달 실패: 꺼짐·없음을 보이려고 프로필 목록을 새로 받는다.
         if m.dispatchError == ProfileChat.unavailableCode { Task { await loadProfiles() } }
-        if m.role == .assistant || m.isStopLine { stopTyping(m.chatId) }
+        if m.isStopLine {
+            stopTyping(m.chatId)
+        } else if m.role == .assistant {
+            // 답이 오면 입력 중 표시는 내리지만 턴은 닫지 않는다(중간 답일 수 있다). 턴은 typing.stopped에서 닫는다
+            // (끝 이벤트가 없는 예전 플러그인은 마지막 틱 뒤 typingTimeout).
+            hideTyping(m.chatId)
+        }
     }
 
     private func noteSuccess() {
@@ -1576,17 +1591,49 @@ final class ChatStore {
         typingChatIds.insert(chatId)
         typingTimers[chatId]?.cancel()
         typingTimers[chatId] = Task { [weak self] in
-            try? await Task.sleep(for: Self.typingTimeout)
+            try? await self?.sleep(Self.typingTimeout)
             guard !Task.isCancelled, let self else { return }
             if self.typingChatIds.remove(chatId) != nil { self.onChatChange?(.typing(chatId: chatId, active: false)) }
         }
+        openTurn(chatId)
         onChatChange?(.typing(chatId: chatId, active: true))
     }
 
-    private func stopTyping(_ chatId: String) {
+    /// 마지막 대화 메시지(대기 중 제외)가 서버에 넘어간 내 질문이다: 이 턴의 답이 아직 하나도 없다.
+    private func awaitsFirstAnswer(_ chatId: String) -> Bool {
+        guard let last = messages[chatId]?.last(where: { ($0.role == .user || $0.role == .assistant) && !$0.isQueued })
+        else { return false }
+        return last.role == .user && !last.isLocal && !last.needsRetry
+    }
+
+    /// 열린 턴인가(입력 중 틱이 왔고 끝 이벤트·멈춤·시간 초과 전). 최신에 붙은 창에서만.
+    func isTurnOpen(_ chatId: String) -> Bool { openTurnChatIds.contains(chatId) && !hasNewer(chatId) }
+
+    /// 입력 중 표시만 내린다(턴은 열린 채).
+    private func hideTyping(_ chatId: String) {
         typingTimers[chatId]?.cancel()
         typingTimers[chatId] = nil
         if typingChatIds.remove(chatId) != nil { onChatChange?(.typing(chatId: chatId, active: false)) }
+    }
+
+    /// 입력 중 표시를 내리고 턴도 닫는다(끝 이벤트·멈춤 줄·대화 지움).
+    private func stopTyping(_ chatId: String) {
+        hideTyping(chatId)
+        openTurnTimers[chatId]?.cancel()
+        openTurnTimers[chatId] = nil
+        openTurnChatIds.remove(chatId)
+    }
+
+    /// 턴을 열어 두고, 입력 중 틱이 typingTimeout 동안 없으면 닫는다(틱마다 다시 잰다). 끝 이벤트가 없는 예전 플러그인용.
+    private func openTurn(_ chatId: String) {
+        openTurnChatIds.insert(chatId)
+        openTurnTimers[chatId]?.cancel()
+        openTurnTimers[chatId] = Task { [weak self] in
+            try? await self?.sleep(Self.typingTimeout)
+            guard !Task.isCancelled, let self else { return }
+            self.openTurnChatIds.remove(chatId)
+            self.openTurnTimers[chatId] = nil
+        }
     }
 }
 
