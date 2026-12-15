@@ -3,12 +3,10 @@ import XCTest
 
 /// 새 대화 화면의 모델·추론 강도 칩: 보일 때, 바꿈 표시, 프로필을 바꾸면 기본으로, 첫 메시지에 실어 보내기.
 final class NewChatModelLogicTests: XCTestCase {
-    func testChipShowsOnlyForAChosenProfileOutsideSecret() {
-        XCTAssertTrue(NewChatModel.showsChip(profile: "default", supported: true, secret: false))
-        XCTAssertTrue(NewChatModel.showsChip(profile: "work", supported: true, secret: false))
-        XCTAssertFalse(NewChatModel.showsChip(profile: nil, supported: true, secret: false), "자동은 프로필이 정해지지 않아 숨긴다")
-        XCTAssertFalse(NewChatModel.showsChip(profile: "default", supported: false, secret: false))
-        XCTAssertFalse(NewChatModel.showsChip(profile: "default", supported: true, secret: true))
+    func testChipShowsForEveryProfileChoiceIncludingAutoButNotSecret() {
+        XCTAssertTrue(NewChatModel.showsChip(supported: true, secret: false), "자동도 보인다(기본 프로필의 목록)")
+        XCTAssertFalse(NewChatModel.showsChip(supported: false, secret: false))
+        XCTAssertFalse(NewChatModel.showsChip(supported: true, secret: true))
     }
 
     func testChangedOnlyWhenSomethingWasChosen() {
@@ -33,12 +31,11 @@ final class NewChatModelLogicTests: XCTestCase {
         XCTAssertEqual(NewChatModel.settings(afterProfileChange: "work", to: "work", current: high), high)
     }
 
-    func testRequestSettingsOnlyForAChosenProfileAndAChange() {
+    func testRequestSettingsOnlyForAChange() {
         let high = ChatSettings(model: nil, reasoning: "high")
-        XCTAssertEqual(NewChatModel.requestSettings(high, profile: "default"), high)
-        XCTAssertNil(NewChatModel.requestSettings(high, profile: nil))
-        XCTAssertNil(NewChatModel.requestSettings(ChatSettings(model: nil, reasoning: nil), profile: "default"))
-        XCTAssertNil(NewChatModel.requestSettings(nil, profile: "default"))
+        XCTAssertEqual(NewChatModel.requestSettings(high), high)
+        XCTAssertNil(NewChatModel.requestSettings(ChatSettings(model: nil, reasoning: nil)))
+        XCTAssertNil(NewChatModel.requestSettings(nil))
     }
 }
 
@@ -84,14 +81,43 @@ final class NewChatModelStoreTests: XCTestCase {
         XCTAssertEqual(store.chatSettings["c_new"], luna)
     }
 
-    func testRejectedSettingsAreDroppedSoTheRetryUsesTheDefault() async throws {
+    func testRejectedSettingsLeaveTheMessageUnsentAndAskToPickAgain() async {
         api.sendError = .badRequest("unknown model")
-        _ = await store.send(text: "hi", in: nil, profile: "default", settings: luna)
+        let outcome = await store.send(text: "hi", in: nil, profile: "default", settings: luna)
+        XCTAssertEqual(outcome, .settingsRejected(text: "hi", attachments: []), "글을 입력창에 돌려준다")
+        XCTAssertNil(store.messages[ChatStore.draftChatId], "보내지 않은 메시지를 남기지 않는다")
+        XCTAssertEqual(store.lastMutationError, "모델 설정 실패 · 다시 선택 필요")
+        XCTAssertEqual(api.sendSettings, [luna], "프로필 기본으로 몰래 다시 보내지 않는다")
+        XCTAssertNil(store.chatSettings["c_new"])
+    }
+
+    func testOtherBadRequestsKeepTheSettingsForTheRetry() async throws {
+        api.sendError = .badRequest("text is required")
+        let outcome = await store.send(text: "hi", in: nil, profile: "default", settings: luna)
+        XCTAssertEqual(outcome, .failed)
         let localId = try XCTUnwrap(store.messages[ChatStore.draftChatId]?.first?.id)
         api.sendError = nil
         _ = await store.retry(localId)
-        XCTAssertEqual(api.sendSettings, [luna, nil])
-        XCTAssertNil(store.chatSettings["c_new"])
+        XCTAssertEqual(api.sendSettings, [luna, luna])
+    }
+
+    func testAutoUsesTheDefaultProfileCatalog() async {
+        var work = testCatalog
+        work.defaultModel = .init(provider: "local", model: "qwen3.6", reasoning: nil)
+        api.profileModelsValue = work
+        await store.loadCatalog(forProfile: "work")
+        await store.loadCatalog(forProfile: nil)
+        XCTAssertEqual(store.catalog(forProfile: nil), testCatalog)
+        XCTAssertEqual(ModelChip.text(settings: nil, catalog: store.catalog(forProfile: nil)), "gpt-6.1-sol · medium")
+        XCTAssertEqual(api.catalogCalls, 1, "자동은 GET /models")
+    }
+
+    func testAutoSendsTheSettingsButTakesTheServerValueForTheChat() async {
+        let outcome = await store.send(text: "hi", in: nil, settings: luna)
+        XCTAssertEqual(outcome, .sent(chatId: "c_new", messageId: "m_1", autoRouted: nil, profileAuto: nil))
+        XCTAssertEqual(api.sendProfiles, [nil])
+        XCTAssertEqual(api.sendSettings, [luna])
+        XCTAssertNil(store.chatSettings["c_new"], "고른 프로필이 아니면 서버가 기본으로 바꿨을 수 있어 미리 넣지 않는다")
     }
 
     func testCatalogForAProfile() async {

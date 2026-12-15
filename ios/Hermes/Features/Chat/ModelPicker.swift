@@ -113,9 +113,10 @@ enum ModelPickerDraft {
 
 /// 새 대화 화면의 모델 칩 규칙(순수). 설정 nil은 고른 프로필의 기본 모델·강도다.
 enum NewChatModel {
-    /// 칩을 둘 수 있는지: 프로필을 지원하는 서버에서 프로필을 고른 때만(`자동`은 첫 메시지가 프로필을 정해 모델 목록을 모른다). 시크릿은 아니다.
-    static func showsChip(profile: String?, supported: Bool, secret: Bool) -> Bool {
-        profile != nil && supported && !secret
+    /// 칩을 둘 수 있는지: 프로필을 지원하는 서버의 일반 새 대화. `자동`(nil)은 기본 프로필의 모델 목록으로 고른다
+    /// (서버가 고른 프로필에 그 모델이 없으면 그 프로필의 기본을 쓴다). 시크릿은 아니다.
+    static func showsChip(supported: Bool, secret: Bool) -> Bool {
+        supported && !secret
     }
 
     /// 프로필 기본에서 바꿨는지(칩에 테두리).
@@ -129,10 +130,9 @@ enum NewChatModel {
         old == new ? current : nil
     }
 
-    /// 첫 메시지에 실어 보낼 설정: 프로필을 골랐고 기본에서 바꿨을 때만.
-    static func requestSettings(_ settings: ChatSettings?, profile: String?) -> ChatSettings? {
-        guard profile != nil, isChanged(settings) else { return nil }
-        return settings
+    /// 첫 메시지에 실어 보낼 설정: 기본에서 바꿨을 때만.
+    static func requestSettings(_ settings: ChatSettings?) -> ChatSettings? {
+        isChanged(settings) ? settings : nil
     }
 
     /// VoiceOver 이름: `모델 <모델> · <강도>`, 바꿨으면 `, 바뀜`.
@@ -172,8 +172,8 @@ private struct ModelChipLabel: View {
 /// 새 대화 입력창 아래 줄, 프로필 칩 옆의 모델 칩. 고른 값은 화면 상태로만 두고 첫 메시지와 함께 보낸다.
 struct NewChatModelChipButton: View {
     @Environment(ChatStore.self) private var store
-    /// 고른 프로필("default" = 기본).
-    let profile: String
+    /// 고른 프로필("default" = 기본, nil = 자동: 기본 프로필의 모델 목록).
+    let profile: String?
     @Binding var selection: ChatSettings?
     @State private var showSheet = false
 
@@ -225,7 +225,7 @@ struct ModelPickerSheet: View {
     /// 무엇의 설정인지: 있는 대화(서버에 저장) 또는 아직 없는 새 대화(고른 값만 돌려주고 첫 메시지와 함께 간다).
     enum Target {
         case chat(String)
-        case newChat(profile: String, selection: Binding<ChatSettings?>)
+        case newChat(profile: String?, selection: Binding<ChatSettings?>)
     }
 
     @Environment(ChatStore.self) private var store
@@ -238,7 +238,7 @@ struct ModelPickerSheet: View {
     @State private var path: [ModelPickerRoute] = []
 
     init(chatId: String) { target = .chat(chatId) }
-    init(newChatProfile profile: String, selection: Binding<ChatSettings?>) {
+    init(newChatProfile profile: String?, selection: Binding<ChatSettings?>) {
         target = .newChat(profile: profile, selection: selection)
     }
 
@@ -270,6 +270,11 @@ struct ModelPickerSheet: View {
                                 .accessibilityIdentifier("modelSheet.saveFailed")
                         }
                         Text(chatId == nil ? "첫 메시지부터 적용 · 이 대화에만" : "이 대화에만 적용").font(.footnote).foregroundStyle(Theme.muted).padding(.top, 4)
+                        if case .newChat(nil, _) = target {
+                            Text("자동 · 연결된 프로필에 없는 모델이면 그 프로필 기본")
+                                .font(.footnote).foregroundStyle(Theme.muted)
+                                .accessibilityIdentifier("modelSheet.autoNote")
+                        }
                     } else {
                         Text("불러오기 실패").foregroundStyle(Theme.muted).frame(maxWidth: .infinity).padding(.top, 40)
                     }
@@ -279,16 +284,10 @@ struct ModelPickerSheet: View {
             .background(Theme.bg)
             .navigationTitle("모델")
             .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .bottom) {
-                Button { Task { await finish() } } label: {
-                    Text("완료").font(.headline).frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundStyle(Theme.onPrimary)
-                        .background(Theme.primary, in: RoundedRectangle(cornerRadius: 22))
+            .toolbar {
+                ConfirmToolbarItem(label: "완료", identifier: "modelSheet.done", disabled: saving) {
+                    Task { await finish() }
                 }
-                .disabled(saving)
-                .padding()
-                .background(Theme.bg)
-                .accessibilityIdentifier("modelSheet.done")
             }
         }
         .task {

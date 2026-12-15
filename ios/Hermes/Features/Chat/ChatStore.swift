@@ -32,6 +32,9 @@ enum SendOutcome: Equatable {
     case failed
     /// 시크릿 새 대화를 서버가 거절했다(시크릿 프로필 없음). 낙관적 메시지는 지웠고, 보낸 글·첨부를 입력창에 되돌린다.
     case secretUnavailable(text: String, attachments: [DraftAttachment])
+    /// 새 대화의 첫 메시지에 고른 모델·추론 강도를 서버가 거절했다(400). 낙관적 메시지는 지웠고(보내지 않음),
+    /// 보낸 글·첨부를 입력창에 되돌린다. 사용자가 모델을 다시 고르고 보낸다(프로필 기본으로 몰래 바꾸지 않는다).
+    case settingsRejected(text: String, attachments: [DraftAttachment])
 }
 
 /// 시크릿 대화를 지운 결과(화면 아래 알림).
@@ -1163,7 +1166,9 @@ final class ChatStore {
                 draftSecrets.remove(local.id)
             }
             // 서버는 새로 만든 대화에만 고른 모델을 쓴다: 그 대화의 칩이 설정을 다시 받기 전에도 고른 값을 보인다.
-            if let chosen = draftSettings.removeValue(forKey: local.id), target == nil, resp.routed == "new" {
+            // 고른 프로필(chosen)일 때만: 자동으로 정한 프로필은 그 프로필의 기본으로 바뀌었을 수 있어 서버 값을 받는다.
+            if let chosen = draftSettings.removeValue(forKey: local.id), target == nil, resp.routed == "new",
+               resp.profileRoute == "chosen" {
                 chatSettings[chatId] = chosen
             }
             if chatId != local.chatId { remove(local.id, from: local.chatId) }
@@ -1180,16 +1185,16 @@ final class ChatStore {
             return .sent(chatId: chatId, messageId: message.id, autoRouted: resp.candidate, profileAuto: profileAuto)
         } catch APIError.secretProfileMissing where secret {
             // 시크릿 프로필이 없다: 낙관적 메시지를 지우고 글·첨부를 돌려준다(화면이 입력창에 되돌리고 일반으로 바꾼다).
-            let attachments = (drafts[local.id] ?? []).map { draft -> DraftAttachment in
-                var d = draft
-                d.state = .pending
-                return d
-            }
-            remove(local.id, from: local.chatId)
-            drafts[local.id] = nil
+            let attachments = takeBack(local)
             draftSecrets.remove(local.id)
             lastMutationError = Self.secretProfileMissingMessage
             return .secretUnavailable(text: local.content, attachments: attachments)
+        } catch APIError.badRequest(let reason) where target == nil && draftSettings[local.id] != nil
+                    && Self.settingsRejections.contains(reason) {
+            // 고른 모델·강도를 서버가 거절했다(그 사이 목록에서 빠짐 등): 보내지 않은 채 글·첨부를 돌려주고 다시 고르게 한다.
+            let attachments = takeBack(local)
+            lastMutationError = Self.settingsRejectedOnSendMessage
+            return .settingsRejected(text: local.content, attachments: attachments)
         } catch {
             if case let (key, index)? = locate(local.id), messages[key]?[index].isLocal == true {
                 messages[key]?[index].status = .failed
@@ -1203,13 +1208,20 @@ final class ChatStore {
                 draftSettings[local.id] = nil  // 그 프로필의 모델이었다
                 await loadProfiles()
             }
-            // 고른 모델·강도를 서버가 거절했다(그 사이 목록에서 빠짐 등): 버려 다시 보내기는 프로필 기본으로 간다.
-            if target == nil, draftSettings[local.id] != nil, case .badRequest(let reason) = error as? APIError,
-               Self.settingsRejections.contains(reason) {
-                draftSettings[local.id] = nil
-            }
             return .failed
         }
+    }
+
+    /// 보내지 못한 낙관적 메시지를 지우고 그 첨부를 다시 보낼 수 있는 상태로 돌려준다(입력창에 되돌릴 때).
+    private func takeBack(_ local: ChatMessage) -> [DraftAttachment] {
+        let attachments = (drafts[local.id] ?? []).map { draft -> DraftAttachment in
+            var d = draft
+            d.state = .pending
+            return d
+        }
+        remove(local.id, from: local.chatId)
+        drafts[local.id] = nil
+        return attachments
     }
 
     // MARK: - 시크릿 대화
@@ -1217,6 +1229,7 @@ final class ChatStore {
     static let secretProfileMissingMessage = "시크릿 프로필 없음"
     /// 첫 메시지의 모델·추론 강도를 서버가 거절한 이유(POST /messages 400 error).
     static let settingsRejections: Set<String> = ["unknown model", "reasoning not offered by this model"]
+    static let settingsRejectedOnSendMessage = "모델 설정 실패 · 다시 선택 필요"
 
     /// 이 기기가 시작한 시크릿 대화인지.
     func isSecret(_ chatId: String) -> Bool { secretChatIds.contains(chatId) }

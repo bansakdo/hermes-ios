@@ -575,7 +575,7 @@ final class VoiceCallSession {
             stage = .answering
             armTimeout()
             scan()
-        case .failed, .secretUnavailable:  // 통화는 시크릿으로 보내지 않는다
+        case .failed, .secretUnavailable, .settingsRejected:  // 통화는 시크릿·모델 설정으로 보내지 않는다
             guard stage == .sending else { return }
             if let held = takeHeld() { send(held); return }
             speakNotice(Self.sendFailedPhrase)

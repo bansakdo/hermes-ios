@@ -984,8 +984,7 @@ struct ChatView: View {
                     ModelChipButton(chatId: chatId)
                 } else if store.profileChatSupported, !isSecret {
                     ProfileChipButton(selection: $newChatProfile)  // 시크릿은 서버가 시크릿 프로필로 고정한다
-                    if NewChatModel.showsChip(profile: newChatProfile, supported: store.profileChatSupported, secret: isSecret),
-                       let newChatProfile {
+                    if NewChatModel.showsChip(supported: store.profileChatSupported, secret: isSecret) {
                         NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
                     }
                 }
@@ -1107,6 +1106,10 @@ struct ChatView: View {
             navigation.setSecretNewChat(false, route: newChatRoute)
             if draft.isEmpty { draft = text }
             if attachments.isEmpty { attachments = returned }
+        case let .settingsRejected(text, returned):
+            // 고른 모델·강도 거절(배너는 스토어가 띄운다): 보낸 글·첨부를 돌려주고 칩은 그대로 두어 다시 고르게 한다.
+            if draft.isEmpty { draft = text }
+            if attachments.isEmpty { attachments = returned }
         }
     }
 
@@ -1198,7 +1201,7 @@ struct ChatView: View {
             let outcome = await store.send(text: text, attachments: sending, in: chatId,
                                            profile: chatId == nil && !secret ? newChatProfile : nil,
                                            settings: chatId == nil && !secret
-                                               ? NewChatModel.requestSettings(newChatSettings, profile: newChatProfile) : nil,
+                                               ? NewChatModel.requestSettings(newChatSettings) : nil,
                                            secret: secret)
             noteSecretStarted(outcome, token: token)
             // 늦게 온 거절이 그사이 새로 켠 시크릿 화면을 끄지 않게, 보낸 화면이 아직 그대로일 때만 되돌린다.
