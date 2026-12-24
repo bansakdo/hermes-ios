@@ -70,16 +70,19 @@ enum ModelChip {
     }
 
     /// 모델 이름을 이 너비보다 짧게 줄이지 않는다(글자 높이의 배수라 글씨 크기를 따른다. 대략 `gpt…mini`).
-    static func minimumModelWidth(lineHeight: CGFloat) -> CGFloat { lineHeight * 3.5 }
+    /// yields: 새 대화 칩 줄에서는 프로필 이름을 자르기 전에 모델 이름이 `…`만 남을 때까지 비켜 준다.
+    static func minimumModelWidth(lineHeight: CGFloat, yields: Bool = false) -> CGFloat { lineHeight * (yields ? 1 : 3.5) }
 }
 
 /// 칩 안의 배치: [모델 이름(줄어듦)][` · 강도` + 화살표(줄지 않음)]를 한 줄로. ModelChip.widths를 그대로 따른다.
 struct ModelChipLayout: Layout {
+    var yields = false
+
     private func widths(_ subviews: Subviews, available: CGFloat?) -> (model: CGFloat, fixed: CGFloat, height: CGFloat) {
         let model = subviews[0].sizeThatFits(.unspecified)
         let fixed = subviews[1].sizeThatFits(.unspecified)
         let w = ModelChip.widths(model: model.width, fixed: fixed.width, available: available,
-                                 minimumModel: ModelChip.minimumModelWidth(lineHeight: model.height))
+                                 minimumModel: ModelChip.minimumModelWidth(lineHeight: model.height, yields: yields))
         // 줄인 이름은 글자 경계에서 끊겨 받은 너비보다 좁을 수 있다: 실제 너비로 붙여 ` · 강도` 앞에 빈틈이 생기지 않게 한다.
         let shown = w.model < model.width
             ? min(w.model, subviews[0].sizeThatFits(ProposedViewSize(width: w.model, height: model.height)).width)
@@ -113,6 +116,9 @@ enum ModelPickerDraft {
 
 /// 새 대화 화면의 모델 칩 규칙(순수). 설정 nil은 고른 프로필의 기본 모델·강도다.
 enum NewChatModel {
+    /// 새 대화 칩 줄의 글씨 상한. 더 키우면 좁은 화면에서 `프로필`과 `강도`만으로 한 줄을 넘친다(칩을 눌러 여는 시트는 제한 없음).
+    static let maxChipTypeSize = DynamicTypeSize.accessibility1
+
     /// 칩을 둘 수 있는지: 프로필을 지원하는 서버의 일반 새 대화. `자동`(nil)은 기본 프로필의 모델 목록으로 고른다
     /// (서버가 고른 프로필에 그 모델이 없으면 그 프로필의 기본을 쓴다). 시크릿은 아니다.
     static func showsChip(supported: Bool, secret: Bool) -> Bool {
@@ -146,9 +152,10 @@ enum NewChatModel {
 private struct ModelChipLabel: View {
     let parts: ModelChip.Parts
     var changed = false
+    var yields = false
 
     var body: some View {
-        ModelChipLayout {
+        ModelChipLayout(yields: yields) {
             Text(parts.model)
                 .foregroundStyle(Theme.strong)
                 .lineLimit(1)
@@ -169,7 +176,7 @@ private struct ModelChipLabel: View {
     }
 }
 
-/// 새 대화 입력창 아래 줄, 프로필 칩 옆의 모델 칩. 고른 값은 화면 상태로만 두고 첫 메시지와 함께 보낸다.
+/// 새 대화 입력창 위 줄, 프로필 칩 옆의 모델 칩. 고른 값은 화면 상태로만 두고 첫 메시지와 함께 보낸다.
 struct NewChatModelChipButton: View {
     @Environment(ChatStore.self) private var store
     /// 고른 프로필("default" = 기본, nil = 자동: 기본 프로필의 모델 목록).
@@ -181,7 +188,8 @@ struct NewChatModelChipButton: View {
         let catalog = store.catalog(forProfile: profile)
         Button { showSheet = true } label: {
             ModelChipLabel(parts: ModelChip.parts(settings: selection, catalog: catalog),
-                           changed: NewChatModel.isChanged(selection))
+                           changed: NewChatModel.isChanged(selection), yields: true)
+                .dynamicTypeSize(...NewChatModel.maxChipTypeSize)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(NewChatModel.accessibilityLabel(settings: selection, catalog: catalog))

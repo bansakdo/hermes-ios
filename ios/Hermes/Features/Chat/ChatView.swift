@@ -35,6 +35,7 @@ struct ChatView: View {
     @State private var previousFold: TurnGrouping.LiveFold?
     @State private var previousExpanded: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     /// 넓은 화면 두 칸의 오른쪽 칸이면 대화 내용·입력창 최대 폭(가운데 맞춤). 한 칸 화면은 nil(제한 없음).
     @Environment(\.chatReadableWidth) private var readableWidth
     /// Duo 안쪽 화면 세로의 오른쪽 칸 맨 아래 화면이면 제목 줄 왼쪽의 `채팅 목록` 원 동작(ChatListTitleRow).
@@ -914,6 +915,34 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if showsNewChatChips { newChatChips }
+            composerBox
+        }
+        .padding(.horizontal)
+        .chatReadableWidth(readableWidth)  // 넓은 화면: 목록 행(좌우 여백 16 포함)과 같은 폭으로 가운데
+        .padding(.top, showsNewChatChips ? 0 : 8)  // 칩 줄은 눌림 영역(44pt)의 위아래 빈 곳이 여백을 대신한다
+        .padding(.bottom, 8)
+        .background(screenBackground)
+    }
+
+    /// 새 대화(아직 chat_id 없음)의 프로필·모델 칩 줄을 보일지: 프로필을 지원하는 서버만.
+    /// 시크릿은 서버가 시크릿 프로필로 고정하고, 그룹은 각 프로필의 모델을 쓴다.
+    private var showsNewChatChips: Bool {
+        chatId == nil && !isGroup && NewChatModel.showsChip(supported: store.profileChatSupported, secret: isSecret)
+    }
+
+    /// 입력창 바로 위 한 줄: 프로필 칩 · 모델 칩. 줄을 바꾸지 않는다: 모자라면 모델 이름부터 줄이고(최소 너비까지),
+    /// 그래도 모자랄 때만 프로필 이름을 줄인다(layoutPriority).
+    private var newChatChips: some View {
+        HStack(spacing: 8) {
+            ProfileChipButton(selection: $newChatProfile).layoutPriority(1)
+            NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
+        }
+        .padding(.bottom, typeSize.isAccessibilitySize ? 6 : 0)  // 큰 글씨는 칩이 눌림 영역을 거의 채워 입력창에 붙는다
+    }
+
+    private var composerBox: some View {
+        VStack(alignment: .leading, spacing: 0) {
             if speech.state != .idle { ReadAloudBar(reader: speech).frame(maxWidth: .infinity) }
             if !attachments.isEmpty || preparingAttachments > 0 {
                 AttachmentPreviewRow(drafts: attachments, preparing: preparingAttachments, onRemove: { id in attachments.removeAll { $0.id == id } },
@@ -931,10 +960,6 @@ struct ChatView: View {
             if let spec = UITestDrafts.spec, attachments.isEmpty { attachments = await UITestDrafts.make(spec) }
         }
         #endif
-        .padding(.horizontal)
-        .chatReadableWidth(readableWidth)  // 넓은 화면: 목록 행(좌우 여백 16 포함)과 같은 폭으로 가운데
-        .padding(.vertical, 8)
-        .background(screenBackground)
     }
 
     /// 아직 손대지 않은 새 대화 화면(대화·글·첨부 없음). 홈 알약이 하나 더 쌓지 않고 이 화면을 다시 쓴다.
@@ -946,7 +971,7 @@ struct ChatView: View {
         ComposerTrailing.hasContent(draft: draft, attachmentCount: attachments.count)
     }
 
-    /// 위: 글 칸이 전체 폭. 아래: `+` · 모델 칩 · 오른쪽 원.
+    /// 위: 글 칸이 전체 폭. 아래: `+` · 모델 칩(기존 대화만) · 오른쪽 원.
     private var composerRow: some View {
         VStack(alignment: .leading, spacing: 0) {
             TextField("", text: $draft,
@@ -993,19 +1018,8 @@ struct ChatView: View {
                 AttachButton(count: attachments.count, preparing: $preparingAttachments,
                              onAdd: { if !attachments.appendCapped($0) { store.report("첨부 최대 \(maxAttachmentCount)개") } },
                              onError: { store.report($0) })
-                // 새 대화(아직 chat_id 없음)에는 프로필 칩(프로필을 지원하는 서버만, 모델 칩은 아래 chip). 기존 대화는 모델 칩.
-                if isGroup {
-                    EmptyView()  // 그룹은 각 프로필의 모델을 쓴다: 모델 칩·통화 버튼이 없다.
-                } else if let chatId {
-                    ModelChipButton(chatId: chatId)
-                } else if store.profileChatSupported, !isSecret {
-                    ProfileChipButton(selection: $newChatProfile)  // 시크릿은 서버가 시크릿 프로필로 고정한다
-                }
-            } chip: {
-                // 새 대화의 모델 칩은 따로 놓는다: 줄이 모자라면 프로필 칩 옆이나 원들 왼쪽 중 넓은 줄로 간다(프로필 칩은 자르지 않는다).
-                if chatId == nil, !isGroup, NewChatModel.showsChip(supported: store.profileChatSupported, secret: isSecret) {
-                    NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
-                }
+                // 기존 대화의 모델 칩. 새 대화의 칩은 입력창 위 줄(newChatChips)에 있고, 그룹은 각 프로필의 모델을 쓴다.
+                if let chatId, !isGroup { ModelChipButton(chatId: chatId) }
             }
             .padding(.bottom, 4)
         }

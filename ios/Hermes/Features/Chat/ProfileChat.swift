@@ -102,10 +102,9 @@ enum ProfileChat {
 
 // MARK: - 새 대화 프로필 칩과 고르기 시트
 
-/// 새 대화 입력창 아래 줄 `+` 옆의 프로필 칩(아이콘 + `자동`/표시 이름). selection nil = 자동.
+/// 새 대화 입력창 위 줄의 프로필 칩(아이콘 + `자동`/표시 이름). selection nil = 자동.
 struct ProfileChipButton: View {
     @Environment(ChatStore.self) private var store
-    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var selection: String?
     @State private var showSheet = false
 
@@ -118,9 +117,7 @@ struct ProfileChipButton: View {
                     ProfileAvatarView(name: selection, size: 20)
                 }
                 Text(ProfileChat.chipText(selection: selection, profiles: store.profiles))
-                    // 큰 글씨(접근성 크기)에서는 두 줄까지: 아래 줄이 원들을 내려도 모자라면 이름을 자르지 않고 접는다.
-                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-                    .multilineTextAlignment(.leading)
+                    .lineLimit(1)
                 Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
             }
             .font(.footnote.weight(.medium))
@@ -131,6 +128,7 @@ struct ProfileChipButton: View {
             .background(Theme.chip, in: Capsule())
             .frame(minHeight: 44)
             .contentShape(Rectangle())
+            .dynamicTypeSize(...NewChatModel.maxChipTypeSize)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("프로필 \(ProfileChat.chipText(selection: selection, profiles: store.profiles))")
