@@ -1647,6 +1647,10 @@ class SettingsCoreStoreTest(AdapterTestBase):
             await self.core.handle(event)
 
         self.adapter.handle_message = handle
+        # disconnect() makes core write gateway_state.json under HERMES_HOME from a background thread: wait for that
+        # write, or it can land while the temp dir is being removed.
+        from gateway.status import flush_runtime_status
+        self.addCleanup(lambda: self.assertTrue(flush_runtime_status(timeout=30)))
         self.addAsyncCleanup(self.adapter.disconnect)
         # What POST /messages does for a new chat with a chosen model (server.py post_message).
         self.store.set_settings(self.chat, model={"provider": "provider-a", "id": "model-a"}, reasoning="high")
