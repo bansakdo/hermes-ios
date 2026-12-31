@@ -10,6 +10,7 @@ struct HermesApp: App {
     @State private var settings: AppSettings
     @State private var store: ChatStore
     @State private var inbox: InboxStore
+    @State private var rooms: RoomStore
     @State private var jobs: JobsStore
     @State private var navigation: AppNavigation
     @State private var speech: SpeechReader
@@ -37,7 +38,15 @@ struct HermesApp: App {
         // 설치 직후가 아니라 처음 메시지를 보낸 뒤 알림 권한을 묻는다(이미 정해졌으면 묻지 않는다. 통화 중이면 끝난 뒤).
         store.onMessageSent = { Task { await push.messageSent() } }
         store.onInboxEvent = { inbox.apply($0) }
-        store.onConnected = { await inbox.refresh() }
+        let rooms = RoomStore(api: api)
+        store.onRoomEvent = { rooms.apply($0) }
+        rooms.onReport = { [weak store] in store?.report($0) }
+        rooms.profileName = { [weak store] in ProfileChat.displayName($0, profiles: store?.profiles ?? []) }
+        _rooms = State(initialValue: rooms)
+        store.onConnected = {
+            await inbox.refresh()
+            await rooms.resync()
+        }
         // 사용자가 다른 프로필에 새 대화를 시작하면 채팅 목록 칩을 `전체`로 되돌려 돌아왔을 때 그 대화가 보이게 한다.
         ConversationProfileFilter.followUserStarts(store: store, settings: settings)
         _store = State(initialValue: store)
@@ -47,6 +56,7 @@ struct HermesApp: App {
         _navigation = State(initialValue: navigation)
         // 두 칸 화면: 열린 대화의 보관·삭제가 서버에서 확인되면 오른쪽 칸에서 그 화면을 뺀다(실패하면 그대로 열려 있다).
         store.onConversationRemoved = { navigation.conversationRemoved($0) }
+        rooms.onDeleted = { navigation.roomRemoved($0) }
         // 시크릿 대화: 앱이 새로 켜지면 지난 실행에서 남은 것을 서버에서 모두 지우고, 화면을 떠나면 확인 없이 바로 지운다.
         store.beginSecretSweep()
         navigation.onSecretLeave = { chatId in
@@ -125,6 +135,7 @@ struct HermesApp: App {
             .environment(navigation)
             .environment(store)
             .environment(inbox)
+            .environment(rooms)
             .environment(jobs)
             .environment(settings)
             .environment(speech)
@@ -168,6 +179,7 @@ struct HermesApp: App {
                 case .active:
                     terminal.scenePhaseBecameActive()
                     store.start()
+                    rooms.setActive(true)
                     Task {
                         await push.refreshAuthorization()
                         await store.resync()
@@ -181,6 +193,7 @@ struct HermesApp: App {
                 case .background:
                     // 백그라운드에서는 소켓이 끊기므로 놓고, 돌아오면 다시 붙어 resync로 빈 곳을 채운다.
                     store.stop()
+                    rooms.setActive(false)
                     speech.stop()
                     terminal.scenePhaseLeftActive()
                 default:

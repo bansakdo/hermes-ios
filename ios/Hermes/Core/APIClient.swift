@@ -26,6 +26,8 @@ enum APIError: Error, Equatable {
     /// 도구 연결 API(`profiles/{name}/mcp…`·`profiles/{name}/plugins…`)의 409: 본문 error 코드
     /// (`exists`·`plugin_owned`·`test_required`·`managed`·`protected`·`busy`).
     case toolConflict(String)
+    /// 단체방 API(`rooms/…`)의 409: 본문 error 코드(`not_paused`·`used_up`·`superseded`·`no_longer_pending` 등).
+    case roomConflict(String)
 }
 
 /// ChatStore가 쓰는 서버 기능. 실제 구현은 APIClient.
@@ -42,8 +44,7 @@ protocol HermesAPI: Sendable {
     /// 다른 프로필로 이어 가기: 새 대화(201)를 돌려준다. 원래 대화는 서버가 보관한다. 같은 clientHandoffId를 다시 보내면
     /// 처음 만든 새 대화가 온다. 그룹·같은 프로필은 .badRequest, 없는 대화는 .notFound, 409는 .handoffConflict(사유).
     func handoff(chatId: String, profile: String, clientHandoffId: String) async throws -> Conversation
-    /// 그룹 만들기·고치기·읽기. 요청 중 구성 변경은 .conflict, 프로필 문제는 .badRequest(사유).
-    func createGroup(title: String, facilitator: String, members: [String], planConfirm: Bool) async throws -> Conversation
+    /// 그룹 고치기·읽기(새로 만들기는 단체방이 대신한다). 요청 중 구성 변경은 .conflict, 프로필 문제는 .badRequest(사유).
     func updateGroup(chatId: String, title: String?, facilitator: String?, members: [String]?, planConfirm: Bool?) async throws -> Conversation
     func group(chatId: String) async throws -> Conversation
     func search(query: String) async throws -> SearchResults
@@ -274,12 +275,6 @@ actor APIClient: HermesAPI {
     func handoff(chatId: String, profile: String, clientHandoffId: String) async throws -> Conversation {
         let body: [String: Any] = ["profile": profile, "client_handoff_id": clientHandoffId]
         return try decode(Conversation.self, try await request("POST", "conversations/\(chatId)/handoff", body: body))
-    }
-
-    func createGroup(title: String, facilitator: String, members: [String], planConfirm: Bool) async throws -> Conversation {
-        let body: [String: Any] = ["title": title, "facilitator": facilitator,
-                                   "members": members, "plan_confirm": planConfirm]
-        return try decode(Conversation.self, try await request("POST", "groups", body: body))
     }
 
     func updateGroup(chatId: String, title: String?, facilitator: String?, members: [String]?, planConfirm: Bool?) async throws -> Conversation {
@@ -745,6 +740,7 @@ actor APIClient: HermesAPI {
         case 409:
             if isMemoryPath(path), errorMessage(data) == "changed" { throw APIError.memory("changed") }
             if isToolPath(path) { throw APIError.toolConflict(errorMessage(data)) }
+            if path.hasPrefix("rooms/") { throw APIError.roomConflict(errorMessage(data)) }
             if errorMessage(data) == "secret_profile_missing" { throw APIError.secretProfileMissing }
             if path.hasPrefix("jobs/") { throw jobConflict(data) }
             if path.hasPrefix("conversations/"), path.hasSuffix("/handoff") { throw APIError.handoffConflict(errorMessage(data)) }
@@ -885,5 +881,76 @@ private final class UploadProgress: NSObject, URLSessionTaskDelegate, @unchecked
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
         guard totalBytesExpectedToSend > 0 else { return }
         report(min(1, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
+    }
+}
+
+extension APIClient: RoomsAPI {
+    /// 방 만들기·참여자 추가: 서버가 프로필마다 연결을 맺느라 오래 걸릴 수 있다.
+    static let roomSeatingTimeout: TimeInterval = 150
+
+    func rooms() async throws -> RoomsEnvelope {
+        try decode(RoomsEnvelope.self, try await request("GET", "rooms"))
+    }
+
+    func room(id: String) async throws -> RoomDetail {
+        try decode(RoomDetail.self, try await request("GET", "rooms/\(id)"))
+    }
+
+    func createRoom(clientId: String, profiles: [String], lead: String, name: String?) async throws -> Room {
+        var body: [String: Any] = ["client_id": clientId, "profiles": profiles, "lead": lead]
+        if let name { body["name"] = name }
+        return try decode(Room.self, try await request("POST", "rooms", body: body, timeout: Self.roomSeatingTimeout))
+    }
+
+    func updateRoom(id: String, name: String?, leadMemberId: String?, addProfiles: [String]?, conclusionBy: RoomConclusionBy?) async throws -> Room {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let leadMemberId { body["lead_member_id"] = leadMemberId }
+        if let addProfiles { body["add_profiles"] = addProfiles }
+        if let conclusionBy { body["conclusion_by"] = conclusionBy.rawValue }
+        return try decode(Room.self, try await request("PATCH", "rooms/\(id)", body: body,
+                                                   timeout: addProfiles == nil ? Self.requestTimeout : Self.roomSeatingTimeout))
+    }
+
+    func deleteRoom(id: String) async throws {
+        _ = try await request("DELETE", "rooms/\(id)")
+    }
+
+    func sendRoomMessage(roomId: String, clientId: String, text: String, to: String?, cardId: String?) async throws -> RoomPending {
+        let body: [String: Any] = ["client_id": clientId, "text": text,
+                                   "to": to as Any? ?? NSNull(), "card_id": cardId as Any? ?? NSNull()]
+        return try decode(RoomPending.self, try await request("POST", "rooms/\(roomId)/messages", body: body))
+    }
+
+    func cancelRoomMessage(roomId: String, clientId: String) async throws {
+        _ = try await request("DELETE", "rooms/\(roomId)/messages/\(clientId)")
+    }
+
+    func concludeRoomCard(roomId: String, cardId: String) async throws {
+        _ = try await request("POST", "rooms/\(roomId)/cards/\(cardId)/conclude", body: [:])
+    }
+
+    func continueRoomCard(roomId: String, cardId: String) async throws {
+        _ = try await request("POST", "rooms/\(roomId)/cards/\(cardId)/continue", body: [:])
+    }
+
+    func stopRoom(id: String) async throws {
+        _ = try await request("POST", "rooms/\(id)/stop", body: [:])
+    }
+
+    func resolveRoomTask(roomId: String, task: RoomCard.UncertainTask, retry: Bool) async throws {
+        _ = try await request("POST", "rooms/\(roomId)/tasks/\(task.taskId)/\(retry ? "retry" : "discard")",
+                              body: ["member_id": task.memberId, "execution_generation": task.executionGeneration])
+    }
+
+    func approveRoomCommand(roomId: String, approval: RoomCard.Approval, choice: String) async throws {
+        _ = try await request("POST", "rooms/\(roomId)/approve",
+                              body: ["member_id": approval.memberId, "task_id": approval.taskId,
+                                     "execution_generation": approval.executionGeneration,
+                                     "request_id": approval.requestId, "choice": choice])
+    }
+
+    func setRoomViewing(roomId: String, viewing: Bool) async throws {
+        _ = try await request("POST", "rooms/\(roomId)/viewing", body: ["viewing": viewing])
     }
 }

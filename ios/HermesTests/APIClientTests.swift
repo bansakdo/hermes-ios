@@ -760,20 +760,6 @@ final class GroupAPITests: XCTestCase {
         (try? JSONSerialization.jsonObject(with: StubURLProtocol.lastBody ?? Data()) as? [String: Any]) ?? [:]
     }
 
-    func testCreateGroupPathAndBody() async throws {
-        let json = group
-        StubURLProtocol.handler = { _ in (201, Data(json.utf8)) }
-        let c = try await client.createGroup(title: "팀", facilitator: "default", members: ["dev"], planConfirm: true)
-        XCTAssertEqual(StubURLProtocol.lastRequest?.httpMethod, "POST")
-        XCTAssertEqual(StubURLProtocol.lastRequest?.url?.path, "/app/groups")
-        let b = body()
-        XCTAssertEqual(b["title"] as? String, "팀")
-        XCTAssertEqual(b["facilitator"] as? String, "default")
-        XCTAssertEqual(b["members"] as? [String], ["dev"])
-        XCTAssertEqual(b["plan_confirm"] as? Bool, true)
-        XCTAssertTrue(c.isGroup)
-    }
-
     func testUpdateGroupSendsOnlyGivenFieldsAndMapsConflict() async throws {
         let json = group
         StubURLProtocol.handler = { _ in (200, Data(json.utf8)) }

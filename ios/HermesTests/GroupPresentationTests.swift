@@ -7,10 +7,10 @@ final class GroupPresentationTests: XCTestCase {
     private let names = ["default": "기본", "dev": "dev", "ops": "ops"]
 
     func testMemberLineFacilitatorFirst() {
-        XCTAssertEqual(GroupPresentation.memberLine(info, names: names), "기본·dev·ops")
+        XCTAssertEqual(GroupPresentation.memberLine(info, names: names), "기본  dev  ops")
         let other = GroupInfo(facilitator: "ops", members: ["default"], planConfirm: false, requestState: "idle")
-        XCTAssertEqual(GroupPresentation.memberLine(other, names: names), "ops·기본")
-        XCTAssertEqual(GroupPresentation.memberLine(other, names: [:]), "ops·default")
+        XCTAssertEqual(GroupPresentation.memberLine(other, names: names), "ops  기본")
+        XCTAssertEqual(GroupPresentation.memberLine(other, names: [:]), "ops  default")
     }
 
     func testStateText() {
@@ -46,7 +46,7 @@ final class GroupPresentationTests: XCTestCase {
     }
 
     func testStrings() {
-        XCTAssertEqual(GroupPresentation.composerPlaceholder, "진행자에게 · @로 멤버 지정")
+        XCTAssertEqual(GroupPresentation.composerPlaceholder, "진행자에게  @로 멤버 지정")
         XCTAssertEqual(GroupPresentation.askLine(member: "개발"), "→ 개발")
     }
 
@@ -125,20 +125,19 @@ final class GroupPresentationTests: XCTestCase {
         XCTAssertNil(GroupPresentation.askMember(args: nil))
         var running = info
         running.requestState = "running"
-        XCTAssertEqual(GroupPresentation.rowLine(running, names: names), "기본·dev·ops · 진행 중")
-        XCTAssertEqual(GroupPresentation.rowLine(info, names: names), "기본·dev·ops")
+        XCTAssertEqual(GroupPresentation.rowLine(running, names: names), "기본  dev  ops   진행 중")
+        XCTAssertEqual(GroupPresentation.rowLine(info, names: names), "기본  dev  ops")
         XCTAssertTrue(GroupPresentation.isActive(running))
         XCTAssertFalse(GroupPresentation.isActive(info))
         XCTAssertFalse(GroupPresentation.isActive(nil))
     }
 
     func testFailureText() {
-        XCTAssertEqual(GroupPresentation.failureText(APIError.conflict(nil), creating: false), "진행 중에는 바꿀 수 없음")
-        XCTAssertEqual(GroupPresentation.failureText(APIError.badRequest("profile not eligible: dev"), creating: true),
-                       "멤버 프로필 사용 불가 · 앱 대화 확인 필요")
-        XCTAssertEqual(GroupPresentation.failureText(APIError.badRequest("x"), creating: true), "입력 확인 필요")
-        XCTAssertEqual(GroupPresentation.failureText(APIError.unreachable, creating: true), "만들기 실패 · 연결 확인 필요")
-        XCTAssertEqual(GroupPresentation.failureText(APIError.unreachable, creating: false), "저장 실패 · 연결 확인 필요")
+        XCTAssertEqual(GroupPresentation.failureText(APIError.conflict(nil)), "진행 중에는 바꿀 수 없음")
+        XCTAssertEqual(GroupPresentation.failureText(APIError.badRequest("profile not eligible: dev")),
+                       "멤버 프로필 사용 불가\n앱 대화 확인 필요")
+        XCTAssertEqual(GroupPresentation.failureText(APIError.badRequest("x")), "입력 확인 필요")
+        XCTAssertEqual(GroupPresentation.failureText(APIError.unreachable), "저장 실패\n연결 확인 필요")
     }
 
     func testPlanStatusLabel() {
@@ -152,16 +151,14 @@ final class GroupPresentationTests: XCTestCase {
         XCTAssertEqual(GroupPlanText.statusLabel(prompt("expired", nil)), "만료됨")
     }
 
-    func testStoreCreateAndUpdateGroup() async {
+    func testStoreUpdatesGroup() async {
         let api = FakeAPI()
         let made = Conversation(chatId: "g_9", title: "점검", summary: nil, createdAt: "a", lastActiveAt: "b", archived: 0,
                                 lastMessage: nil, kind: "group",
                                 group: GroupInfo(facilitator: "default", members: ["dev"], planConfirm: true, requestState: "idle"))
-        api.groupResult = .success(made)
+        api.conversationsList = [made]
         let store = ChatStore(api: api)
-        let created = await store.createGroup(title: "점검", facilitator: "default", members: ["dev"], planConfirm: true)
-        XCTAssertEqual(try? created.get().chatId, "g_9")
-        XCTAssertEqual(store.conversations.first?.chatId, "g_9")
+        await store.refresh()
         var renamed = made
         renamed.title = "새 이름"
         renamed.group?.members = ["dev", "ops"]

@@ -34,6 +34,8 @@ enum ChatLayoutMode: Equatable {
     static let dockedDetailMinWidth: CGFloat = 320
     /// 목록과 대화 칸 사이 경계선 폭.
     static let dockedDividerWidth: CGFloat = 1
+    /// 토론을 여는 동안 왼쪽에 서는 결론 카드의 폭(내용 폭에 맞춰 목록처럼 자른다).
+    static let dockedCardWidth: CGFloat = 400
     /// 끄는 중 최소 폭보다 이만큼 넘게 더 좁히고 손을 떼면 목록을 접는다.
     static let dockedCollapseOvershoot: CGFloat = 60
     /// VoiceOver 위·아래 쓸기 한 번에 바뀌는 폭.
@@ -128,6 +130,7 @@ extension ChatScreen {
         case .chat(let id): (chatId, focusMessageId) = (id, nil)
         case .new: (chatId, focusMessageId) = (nil, nil)
         case .message(let id, let messageId): (chatId, focusMessageId) = (id, messageId)
+        case .room, .roomDiscussion: return nil
         case .archived, .fromHome: return nil  // 홈 표시는 한 겹만 쓴다(openNewChat·continueConversation)
         }
         backGoesHome = route.backGoesHome
@@ -167,6 +170,7 @@ enum ChatSplitPath {
     /// 대화도 그 대화). 보관함 쪽(첫 칸이 보관함)이면 보관함 행. 새 대화 화면이 보이면 아무것도 고르지 않는다.
     static func isSelected(_ row: ChatRoute, in path: [ChatRoute]) -> Bool {
         if selection(path) == .archived { return row == .archived }
+        if let roomId = row.roomId { return path.last?.roomId == roomId }
         guard let id = row.chatId else { return false }
         return shownChatId(path) == id
     }
@@ -174,6 +178,17 @@ enum ChatSplitPath {
     /// 서버가 보관·삭제를 확인한 대화의 화면을 경로에서 뺀다(보이는 대화면 그 화면이 닫히고, 아래 깔린 대화면 그 칸만 빠진다).
     static func removing(_ chatId: String, from path: [ChatRoute]) -> [ChatRoute] {
         path.filter { $0.chatId != chatId }
+    }
+
+    /// 없어진 단체방의 화면(토론 포함)을 경로에서 뺀다.
+    static func removingRoom(_ roomId: String, from path: [ChatRoute]) -> [ChatRoute] {
+        path.filter { $0.roomId != roomId }
+    }
+
+    /// Duo 가로에서 토론이 맨 위면 그 카드: 왼쪽 목록 자리에 결론 카드를 세운다.
+    static func dockedDiscussion(_ path: [ChatRoute], mode: ChatLayoutMode) -> (roomId: String, cardId: String)? {
+        guard mode == .docked, case .roomDiscussion(let roomId, let cardId)? = path.last else { return nil }
+        return (roomId, cardId)
     }
 
     /// 목록 행을 눌렀을 때의 경로: 그 화면 하나만 오른쪽 칸에 둔다(이미 고른 행이면 그 대화의 첫 화면으로).

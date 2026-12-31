@@ -105,7 +105,11 @@ enum ProfileChat {
 /// 새 대화 입력창 위 줄의 프로필 칩(아이콘 + `자동`/표시 이름). selection nil = 자동.
 struct ProfileChipButton: View {
     @Environment(ChatStore.self) private var store
+    @Environment(RoomStore.self) private var rooms
     @Binding var selection: String?
+    let hasAttachments: Bool
+    /// 둘 이상 골라 단체방을 만들었을 때.
+    let onRoomCreated: (Room) -> Void
     @State private var showSheet = false
 
     var body: some View {
@@ -134,9 +138,16 @@ struct ProfileChipButton: View {
         .accessibilityLabel("프로필 \(ProfileChat.chipText(selection: selection, profiles: store.profiles))")
         .accessibilityIdentifier("chat.profileChip")
         .sheet(isPresented: $showSheet) {
-            ProfilePickerSheet(selection: $selection)
-                .presentationDetents([.medium, .large])
-                .presentationBackground(Theme.bg)
+            Group {
+                if rooms.isSupported, RoomPresentation.canPickSeveral(canCreate: rooms.canCreate, seatable: rooms.seatable) {
+                    RoomPickerSheet(selection: $selection, hasAttachments: hasAttachments, onRoomCreated: onRoomCreated)
+                        .presentationDetents([.large])
+                } else {
+                    ProfilePickerSheet(selection: $selection, roomNote: rooms.isSupported ? RoomPresentation.cannotCreate : nil)
+                        .presentationDetents([.medium, .large])
+                }
+            }
+            .presentationBackground(Theme.bg)
         }
     }
 }
@@ -158,6 +169,8 @@ struct ProfilePickerSheet: View {
     @Environment(ChatStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Binding var selection: String?
+    /// 단체방은 있지만 이 서버에서 만들 수 없을 때의 안내.
+    var roomNote: String?
 
     var body: some View {
         NavigationStack {
@@ -183,6 +196,13 @@ struct ProfilePickerSheet: View {
                         .foregroundStyle(Theme.muted)
                         .padding(.horizontal, 4)
                         .accessibilityIdentifier("profileSheet.note")
+                    if let roomNote {
+                        Text(roomNote)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 4)
+                            .accessibilityIdentifier("profileSheet.roomNote")
+                    }
                 }
                 .padding(.horizontal)
                 .padding(.top, 4)

@@ -1,5 +1,5 @@
 // 구현 목적: M16 그룹 대화 화면 캡처 전용 테스트(환경 변수가 없으면 건너뜀): 채팅 목록 그룹 행·그룹 대화(작성자·ask 줄·승인 대기 줄·계획 카드)·
-// 고치기 입력·그룹 정보(잠김/열림)·새 그룹 시트(검증 문구 포함). 실제 게이트웨이가 아닌 가짜 서버에서만 돈다.
+// 고치기 입력·그룹 정보(잠김/열림). 실제 게이트웨이가 아닌 가짜 서버에서만 돈다.
 // 서버는 TEST_RUNNER_HERMES_UITEST_SERVER, 저장 폴더는 HERMES_SHOT_DIR, 접미사는 HERMES_SHOT_SUFFIX.
 import XCTest
 
@@ -72,20 +72,5 @@ final class M16GroupScreenshotTests: XCTestCase {
         shot("info-idle", wait: 1.0)
         tap("group.close")
         app.navigationBars.buttons.firstMatch.tap()
-
-        // 새 그룹 시트: 진행자만 고르면 멤버 안내
-        app.navigationBars.buttons["새 대화"].tap()
-        tap("chat.newGroup")
-        let title = el("group.title")
-        XCTAssertTrue(title.waitForExistence(timeout: 5))
-        title.tap()
-        title.typeText("배포 점검")
-        tap("group.facilitator.default")
-        XCTAssertTrue(el("group.message").waitForExistence(timeout: 5))
-        app.swipeUp()
-        shot("new-group-validation", wait: 1.0)
-        tap("group.member.work-dev")
-        tap("group.member.research-dev")
-        shot("new-group-ready", wait: 1.0)
     }
 }

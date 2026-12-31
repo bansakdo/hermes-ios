@@ -8,6 +8,10 @@ enum ChatRoute: Hashable {
     case new
     case archived
     case message(chatId: String, messageId: String)
+    /// 단체방.
+    case room(String)
+    /// 단체방 카드 하나의 토론. 늘 그 방 화면 위에 쌓인다.
+    case roomDiscussion(roomId: String, cardId: String)
     /// 홈 알약·마이크가 연 화면: 새 대화(`.new`), 또는 그 화면이 `이어서 하기`로 바뀐 대화(`.chat`).
     /// 첫 메시지를 보내 그 대화가 되어도 경로 값은 그대로라 뒤로 가면 늘 홈 탭으로 간다.
     indirect case fromHome(ChatRoute)
@@ -21,13 +25,21 @@ enum ChatRoute: Hashable {
         switch self {
         case .chat(let id), .message(let id, _): id
         case .fromHome(let inner): inner.chatId
-        case .new, .archived: nil
+        case .new, .archived, .room, .roomDiscussion: nil
+        }
+    }
+    /// 이 칸이 보이는 단체방.
+    var roomId: String? {
+        switch self {
+        case .room(let id), .roomDiscussion(let id, _): id
+        default: nil
         }
     }
 }
 
 struct ConversationListView: View {
     @Environment(ChatStore.self) private var store
+    @Environment(RoomStore.self) private var rooms
     @Environment(AppNavigation.self) private var navigation
     @Environment(VoiceCallController.self) private var calls
     @Environment(AppSettings.self) private var settings
@@ -86,6 +98,7 @@ struct ConversationListView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
         // 한 칸 ⇄ 두 칸이 바뀌면 화면이 새로 만들어진다: AppNavigation이 미뤄 둔 경로 바꾸기(새 대화가 된 화면)를 이때 한다.
         .onChange(of: isSplit, initial: true) { _, split in navigation.isSplit = split }
+        .onChange(of: navigation.chatPath) { _, path in rooms.keepScrollAnchors(for: path) }
     }
 
     /// 한 칸(좁은 화면): 지금까지와 같은 스택. 경로 전체가 목록 위에 쌓인다.
@@ -124,11 +137,15 @@ struct ConversationListView: View {
     /// 대화 칸은 두 방향에서 같은 자리라 돌려도 그대로 이어진다.
     private var duoLayout: some View {
         let docked = mode == .docked
+        // 토론을 열면 왼쪽에 목록 대신 그 결론 카드가 선다. 목록은 뒤에 그대로 두어 닫으면 보던 자리다.
+        let discussion = ChatSplitPath.dockedDiscussion(navigation.chatPath, mode: mode)
         // 고른 대화가 없으면(빈 상태에는 제목 줄 원이 없다) 접어 두었어도 목록을 붙여 보인다(세로의 `목록부터`와 같은 규칙).
         let collapsed = docked && settings.dockedListCollapsed && !navigation.chatPath.isEmpty
         let overlayList = ChatLayoutMode.overlayList(mode: mode, pathIsEmpty: navigation.chatPath.isEmpty, isOpen: overlayListOpen)
         let overlayShown = overlayList != .hidden
-        let listButton: ChatListButtonAction? = if collapsed {
+        let listButton: ChatListButtonAction? = if discussion != nil {
+            nil
+        } else if collapsed {
             ChatListButtonAction(label: "채팅 목록 펼치기") { setDockedListCollapsed(false) }
         } else if !docked && !overlayShown {
             ChatListButtonAction(label: "채팅 목록") { overlayListOpen = true }
@@ -138,15 +155,27 @@ struct ConversationListView: View {
         // 가장자리 쓸기는 오른쪽 칸 스택이 비었을 때(맨 아래 화면)만: 위 화면에서는 시스템 뒤로 쓸기를 그대로 둔다.
         let edgeSwipe = listButton != nil && ChatSplitPath.detail(navigation.chatPath).isEmpty
         return HStack(spacing: 0) {
-            if docked && !collapsed {
-                listColumn
-                    .frame(width: displayedDockedListWidth)
-                    .opacity(dragWouldCollapse ? 0.5 : 1)  // 이대로 놓으면 접힌다
-                    .transition(.move(edge: .leading))
-                dockedDivider
-                    .zIndex(1)  // 손잡이 눌림 영역(44pt)이 대화 칸 위로 겹친다
+            if docked && (!collapsed || discussion != nil) {
+                ZStack {
+                    if !collapsed {
+                        listColumn
+                            .opacity(dragWouldCollapse ? 0.5 : 1)  // 이대로 놓으면 접힌다
+                            .accessibilityHidden(discussion != nil)
+                    }
+                    if let discussion { RoomCardPanel(roomId: discussion.roomId, cardId: discussion.cardId) }
+                }
+                .frame(width: discussion == nil ? displayedDockedListWidth
+                       : ChatLayoutMode.clampedDockedListWidth(ChatLayoutMode.dockedCardWidth, contentWidth: contentWidth))
+                .transition(.move(edge: .leading))
+                if discussion == nil {
+                    dockedDivider
+                        .zIndex(1)  // 손잡이 눌림 영역(44pt)이 대화 칸 위로 겹친다
+                } else {
+                    Rectangle().fill(Theme.hairline).frame(width: ChatLayoutMode.dockedDividerWidth).ignoresSafeArea()
+                }
             }
             detailColumn(listButton: listButton, hidden: overlayShown)  // 목록이 열려 있으면 목록이 그 자리를 덮으므로 숨긴다
+                .environment(\.roomDiscussionDocked, discussion != nil)
                 .gesture(ChatListEdgeSwipe(isEnabled: edgeSwipe) { listButton?.run() })
         }
         .gesture(dividerDrag)
@@ -189,6 +218,7 @@ struct ConversationListView: View {
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: overlayList)
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: collapsed)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: discussion?.cardId)
         .background(Theme.bg.ignoresSafeArea())
         // 대화를 고르거나 새 대화를 열면(경로가 바뀌면) 떠 있는 목록을 닫는다.
         .onChange(of: navigation.chatPath) { _, _ in overlayListOpen = false }
@@ -269,7 +299,7 @@ struct ConversationListView: View {
 
     /// 경계 끌기: 끄는 동안 이동만 들고 있다가 놓을 때 저장한다. 고른 대화가 없으면(목록을 강제로 보임) 접지 않고 최소 폭.
     private var dividerDrag: ChatListDividerDrag {
-        ChatListDividerDrag(handleFrame: dividerHandleFrame, isEnabled: mode == .docked && !(settings.dockedListCollapsed && !navigation.chatPath.isEmpty),
+        ChatListDividerDrag(handleFrame: dividerHandleFrame, isEnabled: mode == .docked && ChatSplitPath.dockedDiscussion(navigation.chatPath, mode: mode) == nil && !(settings.dockedListCollapsed && !navigation.chatPath.isEmpty),
                             onChange: { dragTranslation = $0 },
                             onEnd: { dx in
                                 dragTranslation = nil
@@ -343,10 +373,14 @@ struct ConversationListView: View {
         .background(Theme.bg.ignoresSafeArea())
     }
 
+    /// 선택 모드에는 단체방이 보이지 않으므로 `단체방` 칩도 없다(고른 채였으면 `전체`가 된다).
+    private var filterChips: [ConversationProfileFilter.Chip] {
+        ConversationProfileFilter.chips(store.conversations, profiles: store.profiles, roomCount: selecting ? 0 : rooms.rooms.count)
+    }
+
     /// 목록에 보이는 대화(프로필 거르기 반영).
     private var visibleConversations: [Conversation] {
-        let chips = ConversationProfileFilter.chips(store.conversations, profiles: store.profiles)
-        return ConversationProfileFilter.apply(store.conversations, ConversationProfileFilter.resolve(settings.chatProfileFilter, chips: chips))
+        ConversationProfileFilter.apply(store.conversations, ConversationProfileFilter.resolve(settings.chatProfileFilter, chips: filterChips))
     }
 
     /// 선택 모드 제목.
@@ -354,10 +388,13 @@ struct ConversationListView: View {
 
     /// 목록 본문(검색 결과·목록·안내·알림 띠·선택 막대·대화 동작). 내비게이션 막대와 무관한 부분.
     private var listBody: some View {
-        let chips = ConversationProfileFilter.chips(store.conversations, profiles: store.profiles)
+        let chips = filterChips
         let filter = ConversationProfileFilter.resolve(settings.chatProfileFilter, chips: chips)
         let visible = ConversationProfileFilter.apply(store.conversations, filter)
         let sections = ConversationListPresentation.sections(visible)
+        // 선택 모드의 묶음 동작(고정·보관·삭제)은 대화에만 있어 그동안 단체방은 숨긴다.
+        let shownRooms = selecting ? [] : RoomListMerge.visible(rooms.rooms, filter: filter)
+        let recent = RoomListMerge.entries(sections.recent, rooms: shownRooms)
         return Group {
             if searchActive {
                 SearchResultsView(query: query, results: filtered(results, filter), isSearching: isSearching,
@@ -368,10 +405,10 @@ struct ConversationListView: View {
                     Section { bar.profileFilterRow() }.listSectionSpacing(4)
                 }
                 if sections.pinned.isEmpty {
-                    ForEach(sections.recent) { row($0) }
+                    ForEach(recent) { entry($0) }
                 } else {
                     Section { ForEach(sections.pinned) { row($0) } } header: { SectionLabel("고정됨") }
-                    Section { ForEach(sections.recent) { row($0) } } header: { SectionLabel("최근") }
+                    Section { ForEach(recent) { entry($0) } } header: { SectionLabel("최근") }
                 }
                 if store.archivedCount > 0, !selecting {
                     ChatRouteLink(.archived) {
@@ -392,7 +429,9 @@ struct ConversationListView: View {
             .background(Theme.bg)
             .overlay {
                 // 모두 보관했으면 보관함 행이 남아 있으니 빈 화면 안내로 덮지 않는다.
-                if visible.isEmpty, !store.conversations.isEmpty {
+                if !shownRooms.isEmpty {
+                    EmptyView()
+                } else if visible.isEmpty, !store.conversations.isEmpty {
                     ContentUnavailableView(ConversationProfileFilter.emptyText, systemImage: "bubble.left.and.bubble.right")
                         .foregroundStyle(Theme.muted)
                 } else if store.conversations.isEmpty, store.archivedCount == 0, store.connection != .connected {
@@ -434,8 +473,12 @@ struct ConversationListView: View {
                 guard selecting else { return }
                 if list.isEmpty { endSelecting() } else { selection.ids.formIntersection(list.map(\.chatId)) }
             }
-            .refreshable { await store.refresh() }
+            .refreshable {
+                await store.refresh()
+                await rooms.refresh()
+            }
             .task { await store.refresh() }
+            .task { await rooms.refresh() }
             .task { await store.loadProfiles() }
     }
 
@@ -560,7 +603,11 @@ extension ConversationListView {
     /// 대화 화면(새 대화·대화·검색 이동)은 ChatView 호출 하나로 그린다: 두 칸 오른쪽 칸 맨 아래의 새 대화 화면이 대화가 되어 경로가
     /// `.new` → `.chat(id)`로 바뀌어도 같은 분기라 같은 ChatView가 이어진다(자동 연결 알림·입력창 초점·통화 연결 유지).
     private func destination(_ route: ChatRoute) -> some View {
-        if let screen = ChatScreen(route) {
+        if case .room(let id) = route {
+            RoomView(roomId: id)
+        } else if case .roomDiscussion(let id, let cardId) = route {
+            RoomDiscussionView(roomId: id, cardId: cardId)
+        } else if let screen = ChatScreen(route) {
             ChatView(chatId: screen.chatId, focusMessageId: screen.focusMessageId, backGoesHome: screen.backGoesHome,
                      onStartCall: startVoiceCall)
         } else {
@@ -599,6 +646,17 @@ extension ConversationListView {
         guard !Task.isCancelled else { return }
         results = found ?? SearchResults(conversations: [], messages: [])
         isSearching = false
+    }
+
+    @ViewBuilder
+    private func entry(_ entry: ChatListEntry) -> some View {
+        switch entry {
+        case .chat(let conversation): row(conversation)
+        case .room(let room):
+            ChatRouteLink(.room(room.roomId)) { RoomRow(room: room) }
+                .listRowSeparatorTint(Theme.hairline)
+                .accessibilityIdentifier("room.row")
+        }
     }
 
     @ViewBuilder
@@ -771,6 +829,7 @@ final class AppNavigation {
             if oldValue.first != chatPath.first, !retargetingScreen { splitRootID += 1 }
             if let p = pendingRetarget, !(chatPath.indices.contains(p.index) && chatPath[p.index] == p.route) { pendingRetarget = nil }
             pruneComposerDrafts()
+            if let request = roomCardRequest, !chatPath.contains(where: { $0.roomId == request.roomId }) { roomCardRequest = nil }
             noteChatPathChange(from: oldValue)
             checkSecretScreen()
         }
@@ -986,6 +1045,46 @@ final class AppNavigation {
         dropNewChatRequest()
         replaceChatPath([.chat(chatId)])
         tab = .chat
+    }
+
+    /// 알림이 가리킨 카드. 그 방 화면이 그 카드로 옮긴다. id가 달라 같은 알림을 다시 눌러도 다시 옮긴다.
+    struct RoomCardRequest: Equatable {
+        let id = UUID()
+        let roomId: String
+        let cardId: String
+    }
+    /// 옮기고 나면(roomCardShown) 비운다. 그 방이 경로에서 빠져도 비운다: 목록에서 다시 열면 최근 카드부터 보인다.
+    private(set) var roomCardRequest: RoomCardRequest?
+
+    func roomCardShown(_ cardId: String) {
+        if roomCardRequest?.cardId == cardId { roomCardRequest = nil }
+    }
+
+    /// 채팅 탭으로 옮겨 그 단체방을 연다(목록 바로 위 한 칸).
+    func openRoom(_ roomId: String, cardId: String? = nil) {
+        dropNewChatRequest()
+        roomCardRequest = cardId.map { RoomCardRequest(roomId: roomId, cardId: $0) }
+        replaceChatPath([.room(roomId)])
+        tab = .chat
+    }
+
+    /// 방 화면 위에 그 카드의 토론을 연다(이미 열려 있으면 그대로).
+    func openRoomDiscussion(_ roomId: String, cardId: String) {
+        let route = ChatRoute.roomDiscussion(roomId: roomId, cardId: cardId)
+        guard chatPath.last != route else { return }
+        chatPath.append(route)
+    }
+
+    func closeRoomDiscussion() {
+        guard case .roomDiscussion? = chatPath.last else { return }
+        chatPath.removeLast()
+    }
+
+    /// 단체방이 없어졌다(이 기기·다른 기기): 그 방의 화면을 경로에서 뺀다.
+    func roomRemoved(_ roomId: String) {
+        let pruned = ChatSplitPath.removingRoom(roomId, from: chatPath)
+        guard pruned != chatPath else { return }
+        replaceChatPath(pruned)
     }
 
     /// 넘기기 뒤: 맨 위의 원래 대화 화면을 새 대화로 바꾼다(뒤로는 그 아래 화면, 보통 목록. 홈에서 연 화면이면 홈).

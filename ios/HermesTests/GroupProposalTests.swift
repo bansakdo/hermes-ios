@@ -65,21 +65,11 @@ final class GroupProposalTests: XCTestCase {
     }
 
     func testLineupLineAndPlanConfirm() {
-        XCTAssertEqual(GroupProposalText.lineLine(proposal(), names: ["default": "기본"]), "기본·dev·ops")
+        XCTAssertEqual(GroupProposalText.lineLine(proposal(), names: ["default": "기본"]), "기본  dev  ops")
         XCTAssertEqual(GroupProposalText.planConfirmText(proposal()), "계획 확인 켬")
         var off = proposal()
         off.payload.planConfirm = false
         XCTAssertEqual(GroupProposalText.planConfirmText(off), "계획 확인 끔")
-    }
-
-    func testLineupJSONHasWireKeys() throws {
-        let text = try XCTUnwrap(GroupProposalText.lineupJSON(title: "새 이름", facilitator: "ops", members: ["dev"], planConfirm: false))
-        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
-        XCTAssertEqual(Set(obj.keys), ["title", "facilitator", "members", "plan_confirm"])
-        XCTAssertEqual(obj["title"] as? String, "새 이름")
-        XCTAssertEqual(obj["facilitator"] as? String, "ops")
-        XCTAssertEqual(obj["members"] as? [String], ["dev"])
-        XCTAssertEqual(obj["plan_confirm"] as? Bool, false)
     }
 
     func testChooseSendsChoiceNotText() async {
@@ -92,63 +82,26 @@ final class GroupProposalTests: XCTestCase {
         XCTAssertEqual(store.prompt("p_g")?.state, "answered")
     }
 
-    func testCreateSendsCreateAndReturnsGroupId() async {
-        api.answerResult = .success(proposal(state: "answered", answer: "create", group: "g_9"))
-        let r = await store.createProposal("p_g")
-        XCTAssertEqual(try? r.get(), "g_9")
-        XCTAssertEqual(api.answerCalls[0].choice, "create")
-        XCTAssertNil(api.answerCalls[0].text)
-    }
-
-    func testEditedCreateSendsLineupText() async {
-        api.answerResult = .success(proposal(state: "answered", answer: "create", group: "g_9"))
-        let json = GroupProposalText.lineupJSON(title: "고침", facilitator: "default", members: ["dev"], planConfirm: true)
-        _ = await store.createProposal("p_g", lineupJSON: json)
-        XCTAssertEqual(api.answerCalls[0].choice, "create")
-        XCTAssertEqual(api.answerCalls[0].text, json)
-    }
-
-    func testFailedCreateKeepsCardOpenWithReason() async {
-        store.apply(.promptCreated(proposal()))
-        let failed = proposal(error: "profile not eligible: dev")
-        api.answerResult = .failure(.promptFailed(failed))
-        let r = await store.createProposal("p_g")
-        guard case .failure(let f) = r else { return XCTFail("should fail") }
-        XCTAssertEqual(f.text, "프로필 사용 불가 · 앱 대화 확인 필요")
-        XCTAssertTrue(store.prompt("p_g")?.isOpen == true)
-        XCTAssertEqual(store.prompt("p_g")?.payload.error, "profile not eligible: dev")
-    }
-
-    func testBadLineupShowsReasonAndKeepsCardOpen() async {
-        store.apply(.promptCreated(proposal()))
-        api.answerResult = .failure(.badRequest("profile not eligible: dev"))
-        let r = await store.createProposal("p_g", lineupJSON: "{}")
-        guard case .failure(let f) = r else { return XCTFail("should fail") }
-        XCTAssertEqual(f.text, "멤버 프로필 사용 불가 · 앱 대화 확인 필요")
-        XCTAssertTrue(store.prompt("p_g")?.isOpen == true)
-    }
-
     func testAlreadyAnsweredConflictClosesCard() async {
         store.apply(.promptCreated(proposal()))
         api.answerResult = .failure(.conflict(proposal(state: "answered", answer: "create", group: "g_9")))
-        let r = await store.createProposal("p_g")
-        guard case .failure(let f) = r else { return XCTFail("should fail") }
-        XCTAssertEqual(f.text, GroupProposalText.closedText)
+        let ok = await store.choose(proposal(), "dismiss")
+        XCTAssertFalse(ok)
         XCTAssertFalse(store.prompt("p_g")?.isOpen == true)
     }
 
     func testOpenConflictWhileAnotherAnswerRunsShowsClosedText() async {
         store.apply(.promptCreated(proposal()))
         api.answerResult = .failure(.conflict(proposal()))
-        let r = await store.createProposal("p_g")
-        guard case .failure(let f) = r else { return XCTFail("should fail") }
-        XCTAssertEqual(f.text, GroupProposalText.closedText)
+        let ok = await store.choose(proposal(), "dismiss")
+        XCTAssertFalse(ok)
+        XCTAssertEqual(store.answerErrors["p_g"], GroupProposalText.closedText)
     }
 
     func testServerSideReasonsGetOwnText() {
-        XCTAssertEqual(GroupProposalText.errorText("profiles unavailable"), "만들기 실패 · 잠시 후 다시")
-        XCTAssertEqual(GroupProposalText.errorText("profile not eligible: x"), "프로필 사용 불가 · 앱 대화 확인 필요")
-        XCTAssertEqual(GroupProposalText.errorText("title must be a string"), "만들기 실패 · 입력 확인 필요")
+        XCTAssertEqual(GroupProposalText.errorText("profiles unavailable"), "만들기 실패\n잠시 후 다시")
+        XCTAssertEqual(GroupProposalText.errorText("profile not eligible: x"), "프로필 사용 불가\n앱 대화 확인 필요")
+        XCTAssertEqual(GroupProposalText.errorText("title must be a string"), "만들기 실패\n입력 확인 필요")
     }
 
     func testPromptUpdatedEventDecodesAndReplacesStoredPrompt() {
