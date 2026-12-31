@@ -242,9 +242,11 @@ class PushService:
         return self.config is not None and self.sender is not None
 
     async def send(self, kind: str, title: str, body: Optional[str], *, thread_id: str, extra: dict,
-                   filter: Callable[[dict], bool], private_title: Optional[str] = None) -> None:
+                   filter: Callable[[dict], bool], private_title: Optional[str] = None,
+                   claim: Optional[Callable[[str], bool]] = None) -> None:
         """``filter(settings)`` picks the devices; ``private_title`` replaces the title on devices with preview off
-        (default: the title). Never raises."""
+        (default: the title); ``claim(token)`` is asked right before each device's send, False skips the device.
+        Never raises."""
         if not self.enabled:
             return
         try:
@@ -253,6 +255,8 @@ class PushService:
                 return
             badge = self.store.unread_count() if any(d["settings"]["badge"] for d in devices) else None
             for device in devices:
+                if claim is not None and not claim(device["token"]):
+                    continue
                 settings = device["settings"]
                 preview = settings["preview"]
                 payload = build_payload(
@@ -438,6 +442,17 @@ class Notifier:
                               filter=lambda s: s["inbox"], private_title=INBOX_PRIVATE_TITLE)
         except Exception as exc:
             logger.warning("hermes-app: inbox push skipped (%s)", type(exc).__name__)
+            return None
+
+    def room_event(self, title: str, body: str, *, room_id: str, card_id: str,
+                   claim: Callable[[str], bool]) -> Optional[asyncio.Task]:
+        """Something in a hosted room (the relay decides what and when); follows the device's reply setting."""
+        try:
+            return self._send("room", title or DEFAULT_TITLE, _preview(body), thread_id=f"room:{room_id}",
+                              extra={"room_id": room_id, "card_id": card_id}, filter=lambda s: s["replies"],
+                              claim=claim)
+        except Exception as exc:
+            logger.warning("hermes-app: room push skipped (%s)", type(exc).__name__)
             return None
 
     def _memory_allowed(self) -> bool:

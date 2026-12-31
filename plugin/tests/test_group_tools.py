@@ -94,13 +94,12 @@ class RegistrationTest(unittest.TestCase):
         self.ctx = _Ctx()
         hermes_app.register(self.ctx)
 
-    def test_registers_four_tools_in_the_group_toolset(self):
-        self.assertEqual([t["name"] for t in self.ctx.tools], [*TOOLS, "group_propose"])
+    def test_registers_three_tools_in_the_group_toolset(self):
+        self.assertEqual([t["name"] for t in self.ctx.tools], list(TOOLS))  # no group_propose: rooms replaced new groups
         for t in self.ctx.tools:
             self.assertEqual(t["toolset"], TOOLSET)
             self.assertEqual(TOOLSET, "hermes-app-group")
-            lead = "Hermes 앱 일반 대화 전용." if t["name"] == "group_propose" else "Hermes 앱 그룹 진행자 전용."
-            self.assertTrue(t["description"].startswith(lead), t["name"])
+            self.assertTrue(t["description"].startswith("Hermes 앱 그룹 진행자 전용."), t["name"])
             self.assertEqual(t["schema"]["name"], t["name"])
             self.assertEqual(t["schema"]["description"], t["description"])
             self.assertTrue(callable(t["handler"]))
@@ -113,8 +112,6 @@ class RegistrationTest(unittest.TestCase):
         self.assertEqual(item["required"], ["member", "task"])
         self.assertIn("note", schemas["group_plan"]["properties"])
         self.assertEqual(schemas["group_finish"]["required"], ["summary"])
-        self.assertEqual(schemas["group_propose"]["required"], ["title", "facilitator", "members", "brief"])
-        self.assertIn("plan_confirm", schemas["group_propose"]["properties"])
 
     def test_never_shadows_a_core_tool(self):
         from toolsets import _HERMES_CORE_TOOLS

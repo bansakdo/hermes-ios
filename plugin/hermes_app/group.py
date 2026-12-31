@@ -1,12 +1,9 @@
-"""Group chats: who may take part, and the checks behind creating and editing one."""
-import logging
-import uuid
+"""Group chats made before the hosted rooms replaced them: who may take part, and the checks behind editing one."""
 
 MAX_MEMBERS = 5
 TITLE_MAX = 80
 PROFILES_UNAVAILABLE = "profiles unavailable"
-
-logger = logging.getLogger(__name__)
+REPLACED = "groups are replaced by rooms"  # the answer to every way of making a new group
 
 
 def eligible(summary: dict | None) -> bool:
@@ -51,35 +48,3 @@ async def profile_summaries(adapter) -> dict[str, dict]:
     cannot be read)."""
     rows = (await adapter.profiles.list())["profiles"]
     return {r["name"]: r for r in rows if r["name"] != getattr(adapter, "secret_profile", None)}
-
-
-def eligible_profiles(summaries: dict[str, dict]) -> list[dict]:
-    """The profiles that may be in a group, as ``{name, display_name, description}``."""
-    return [{"name": s["name"], "display_name": s.get("display_name"), "description": s.get("description")}
-            for s in summaries.values() if eligible(s)]
-
-
-async def check_new(adapter, title, facilitator, members, plan_confirm) -> tuple[dict | None, str | None]:
-    """(profile summaries, the error for a bad new group or None). The summaries are None when the check stopped
-    before reading them; the error is PROFILES_UNAVAILABLE when they cannot be read."""
-    error = check_title(title)
-    if error is None and not isinstance(plan_confirm, bool):
-        error = "plan_confirm must be a boolean"
-    if error is not None:
-        return None, error
-    try:
-        summaries = await profile_summaries(adapter)
-    except Exception as exc:
-        logger.error("hermes-app: profile list failed (%s)", type(exc).__name__)  # type only: no paths
-        return None, PROFILES_UNAVAILABLE
-    return summaries, check_lineup(facilitator, members, summaries)
-
-
-async def create_group(adapter, title, facilitator, members, plan_confirm) -> tuple[dict | None, str | None]:
-    """Check and create a group with its lane routes: (the group conversation, None) or (None, the reason)."""
-    _, error = await check_new(adapter, title, facilitator, members, plan_confirm)
-    if error is not None:
-        return None, error
-    conv = adapter.store.create_group(f"c_{uuid.uuid4().hex}", title.strip(), facilitator, members, plan_confirm)
-    await adapter.sync_group_routes()
-    return conv, None

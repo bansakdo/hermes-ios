@@ -48,50 +48,38 @@ class GroupApiTest(ServerTestBase):
     def routes(self):
         return {r.chat_id: r.profile for r in self.runner.config.profile_routes}
 
-    async def post(self, **over):
-        body = {"title": "팀", "facilitator": "default", "members": ["ana", "bo", "cy"], "plan_confirm": True}
-        body.update(over)
-        resp = await self.client.post("/groups", json=body, headers=AUTH)
-        return resp.status, await resp.json()
+    async def make(self, title="팀", facilitator="default", members=("ana", "bo", "cy")):
+        """A group from before the hosted rooms, with its lane routes."""
+        self.made = getattr(self, "made", 0) + 1
+        conv = self.store.create_group(f"c_{self.made}", title, facilitator, list(members), True)
+        await self.adapter.sync_group_routes()
+        return conv
 
-    async def test_create_installs_lane_routes(self):
-        status, conv = await self.post()
-        self.assertEqual(status, 201)
-        self.assertEqual(conv["kind"], "group")
-        self.assertNotIn("lanes", conv)
-        self.assertEqual(conv["group"]["members"], ["ana", "bo", "cy"])
-        gid = conv["chat_id"]
+    async def test_new_groups_are_gone(self):
+        body = {"title": "팀", "facilitator": "default", "members": ["ana"], "plan_confirm": True}
+        for path in ("/groups", "/app/groups"):
+            resp = await self.client.post(path, json=body, headers=AUTH)
+            self.assertEqual((resp.status, await resp.json()), (410, {"error": "groups are replaced by rooms"}))
+        self.assertEqual((await self.client.post("/groups", json=body)).status, 401)
+        self.assertEqual(self.store.list_conversations(), [])
+
+    async def test_existing_group_opens_and_takes_messages(self):
+        gid = (await self.make())["chat_id"]
         self.assertEqual(self.routes(), {f"{gid}~ana": "ana", f"{gid}~bo": "bo", f"{gid}~cy": "cy"})
-        status = (await self.client.get(f"/app/groups/{gid}", headers=AUTH)).status
-        self.assertEqual(status, 200)
+        resp = await self.client.get(f"/app/groups/{gid}", headers=AUTH)
+        conv = await resp.json()
+        self.assertEqual((resp.status, conv["kind"], conv["group"]["members"]), (200, "group", ["ana", "bo", "cy"]))
+        self.assertNotIn("lanes", conv)
+        resp = await self.client.post("/messages", json={"chat_id": gid, "text": "점검"}, headers=AUTH)
+        self.assertIn(resp.status, (200, 201, 202))
+        await self.adapter.group_runner.wait_tasks()
+        self.assertEqual([m["content"] for m in self.store.list_messages(gid) if m["role"] == "user"], ["점검"])
         self.assertEqual((await self.client.get("/groups/c_nope", headers=AUTH)).status, 404)
         self.assertEqual((await self.client.get(f"/groups/{self.store.create_conversation()['chat_id']}",
                                                 headers=AUTH)).status, 404)
 
-    async def test_create_rejections(self):
-        cases = [
-            ({"members": []}, "members must be 1-5 profiles"),
-            ({"members": ["ana", "bo", "cy", "di", "ed", "flo"]}, "members must be 1-5 profiles"),
-            ({"members": ["ana", "ana"]}, "duplicate member"),
-            ({"members": ["ana", "default"]}, "facilitator must not be a member"),
-            ({"members": ["ana", "ghost"]}, "profile not eligible: ghost"),
-            ({"members": ["ana", "off"]}, "profile not eligible: off"),
-            ({"members": ["ana", "solo"]}, "profile not eligible: solo"),
-            ({"members": ["ana", "away"]}, "profile not eligible: away"),
-            ({"facilitator": "away"}, "profile not eligible: away"),
-            ({"title": ""}, "title must be 1-80 characters"),
-            ({"title": 3}, "title must be a string"),
-            ({"members": "ana"}, "members must be a list of profile names"),
-            ({"plan_confirm": "yes"}, "plan_confirm must be a boolean"),
-        ]
-        for over, error in cases:
-            status, body = await self.post(**over)
-            self.assertEqual((status, body["error"]), (400, error), over)
-        self.assertEqual(self.store.list_conversations(), [])
-        self.assertEqual(self.routes(), {})
-
     async def test_patch_replaces_members_and_keeps_lane_history(self):
-        _, conv = await self.post()
+        conv = await self.make()
         gid = conv["chat_id"]
         self.store.add_message(f"{gid}~cy", "assistant", "기록")
         resp = await self.client.patch(f"/groups/{gid}", headers=AUTH, json={
@@ -110,12 +98,21 @@ class GroupApiTest(ServerTestBase):
         self.assertEqual(len(self.store.list_messages(f"{gid}~cy")), 1)
 
     async def test_patch_changes_facilitator_and_validates(self):
-        _, conv = await self.post()
+        conv = await self.make()
         gid = conv["chat_id"]
         resp = await self.client.patch(f"/groups/{gid}", headers=AUTH, json={"facilitator": "di"})
         self.assertEqual(resp.status, 200)
         self.assertIn(f"{gid}~di", self.routes())
         for body, error in (({"members": ["ana", "ghost"]}, "profile not eligible: ghost"),
+                            ({"members": ["ana", "off"]}, "profile not eligible: off"),
+                            ({"members": ["ana", "solo"]}, "profile not eligible: solo"),
+                            ({"members": ["ana", "away"]}, "profile not eligible: away"),
+                            ({"facilitator": "away"}, "profile not eligible: away"),
+                            ({"members": ["ana", "bo", "cy", "default", "ed", "flo"]}, "members must be 1-5 profiles"),
+                            ({"members": ["ana", "ana"]}, "duplicate member"),
+                            ({"members": "ana"}, "members must be a list of profile names"),
+                            ({"title": 3}, "title must be a string"),
+                            ({"plan_confirm": "yes"}, "plan_confirm must be a boolean"),
                             ({"members": ["di"]}, "facilitator must not be a member"),
                             ({"members": []}, "members must be 1-5 profiles"),
                             ({"title": " "}, "title must be 1-80 characters")):
@@ -124,7 +121,7 @@ class GroupApiTest(ServerTestBase):
         self.assertEqual((await self.client.patch("/groups/c_nope", headers=AUTH, json={})).status, 404)
 
     async def test_lineup_change_rechecks_everyone_but_other_edits_are_lenient(self):
-        _, conv = await self.post()
+        conv = await self.make()
         gid = conv["chat_id"]
         self.adapter.profiles.rows["ana"] = _summary("ana", parked=True)  # became ineligible later
         resp = await self.client.patch(f"/groups/{gid}", headers=AUTH, json={"title": "이름", "plan_confirm": False})
@@ -136,7 +133,7 @@ class GroupApiTest(ServerTestBase):
         self.assertEqual(self.store.get_group(gid)["members"], ["ana", "bo", "cy"])
 
     async def test_patch_facilitator_moves_the_lane_route(self):
-        _, conv = await self.post(facilitator="di", members=["default", "ed"])
+        conv = await self.make(facilitator="di", members=["default", "ed"])
         gid = conv["chat_id"]
         self.assertEqual(self.routes(), {f"{gid}~di": "di", f"{gid}~ed": "ed"})
         resp = await self.client.patch(f"/groups/{gid}", headers=AUTH, json={"facilitator": "flo"})
@@ -145,7 +142,7 @@ class GroupApiTest(ServerTestBase):
         self.assertIsNotNone(self.store.get_conversation(f"{gid}~di"))  # history kept
 
     async def test_patch_while_request_running_is_409(self):
-        _, conv = await self.post()
+        conv = await self.make()
         gid = conv["chat_id"]
         self.store.update_group(gid, request_state="running")
         for body in ({"members": ["ana"]}, {"facilitator": "di"}):
@@ -163,7 +160,7 @@ class GroupApiTest(ServerTestBase):
         self.assertEqual(self.store.get_conversation(gid)["title"], "이름")
 
     async def test_request_starting_during_the_profile_read_is_409(self):
-        _, conv = await self.post()
+        conv = await self.make()
         gid = conv["chat_id"]
         profiles, store = self.adapter.profiles, self.store
 
@@ -178,8 +175,8 @@ class GroupApiTest(ServerTestBase):
         self.assertEqual(self.store.get_group(gid)["members"], ["ana", "bo", "cy"])
 
     async def test_delete_drops_routes_and_lanes(self):
-        _, conv = await self.post()
-        _, other = await self.post(title="다른 팀", members=["di"])
+        conv = await self.make()
+        other = await self.make(title="다른 팀", members=["di"])
         gid = conv["chat_id"]
         self.assertEqual(len(self.routes()), 4)
         self.assertEqual((await self.client.delete(f"/conversations/{gid}", headers=AUTH)).status, 200)
@@ -188,7 +185,7 @@ class GroupApiTest(ServerTestBase):
         self.assertEqual(self.store.lane_chat_ids(gid), {})
 
     async def test_reconnect_reinstalls_lane_routes(self):
-        _, conv = await self.post()
+        conv = await self.make()
         gid = conv["chat_id"]
         self.runner.config.profile_routes = []
         await self.adapter._sync_profile_routes()

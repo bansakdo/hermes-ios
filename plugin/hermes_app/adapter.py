@@ -37,6 +37,9 @@ from . import profile_routes
 from .profiles import NO_TOOLS, ProfilesService, app_turn_toolsets
 from .push import ApnsConfig, Notifier, PushService
 from . import secret
+from .room_gateway import HostGateway, RoomGateway
+from .room_relay import PROFILES_ENV, RoomRelay, profile_list
+from .room_store import RoomStore
 from .router import (LLM, ROUTER_DEFAULTS, ROUTER_TASK, SUMMARY_EVERY, ProfileDecision, ProfileRouter, RouteDecision,
                      TopicRouter, aux_complete, main_complete, summarize_dialogue)
 from .server import build_app, core_auto_titles, start_server
@@ -576,6 +579,13 @@ class HermesAppAdapter(BasePlatformAdapter):
         # What becomes a push: replies only while the app is away (no event socket), inbox items always.
         self.notifier = Notifier(lambda: self.push, self.hub.has_subscribers)
         self.memory_inbox.on_created = self.notifier.inbox_created
+        # Hosted rooms: the relay to Hermes' own gateway. It connects in the background from connect() on.
+        # Only the profiles in HERMES_APP_ROOM_PROFILES (read at connect) may be put into one from the app.
+        self.room_profiles: list[str] = []
+        self.rooms = RoomRelay(RoomStore(self.store), RoomGateway, self.hub.publish, host_gateway=HostGateway,
+                               allowed=lambda: self.room_profiles,
+                               notify=self.notifier.room_event, profile_names=self._profile_display_names,
+                               excluded=lambda: self.secret_profile)
         self._turn_started_at: dict[str, str] = {}  # chat -> when core began its current turn (loop thread only)
         # Secret conversations: the profile they are pinned to (HERMES_APP_SECRET_PROFILE, read at connect), their ids
         # (read by the log filter and the tool hook from core's threads, so a plain set), the hourly sweep, and the
@@ -610,6 +620,7 @@ class HermesAppAdapter(BasePlatformAdapter):
             await self._sync_profile_routes()
             self._start_memory_sync()
             self._start_secret_sweep()
+            self.rooms.start()
             return True
         raw_port = get_scoped_secret("HERMES_APP_PORT", "") or DEFAULT_PORT
         try:
@@ -642,11 +653,13 @@ class HermesAppAdapter(BasePlatformAdapter):
             if config is None:
                 logger.info("hermes-app: APNs is not configured; push notifications are off")
         self.secret_profile = secret.profile_name(get_scoped_secret(secret.PROFILE_ENV, ""))
+        self.room_profiles = profile_list(get_scoped_secret(PROFILES_ENV, ""))
         _activate(self)
         await self._sync_profile_routes()
         self._mark_connected()
         self._start_memory_sync()
         self._start_secret_sweep()
+        self.rooms.start()
         self.store.purge_orphan_attachments()  # uploads that never got sent
         for chat_id in self.store.chats_with_queued():  # queued before a restart: send once no turn is running
             self.kick_queue(chat_id)
@@ -671,6 +684,10 @@ class HermesAppAdapter(BasePlatformAdapter):
             if task is None or task.done():  # a summary still running in this process is left to finish
                 self._finish_handoff(chat_id, None)
         self.group_runner.recover()  # a request cut off mid-run ends; one waiting for plan approval is kept
+
+    async def _profile_display_names(self) -> dict[str, str]:
+        rows = (await self.profiles.list())["profiles"]
+        return {r["name"]: r["display_name"] for r in rows if r.get("display_name")}
 
     def _start_secret_sweep(self) -> None:
         """Attach the log filter and start the secret sweep once (a repeat connect keeps the running one)."""
@@ -788,6 +805,7 @@ class HermesAppAdapter(BasePlatformAdapter):
             self._secret_sweep_task.cancel()
             self._secret_sweep_task = None
         secret.detach_log_filter(self._secret_log_filter)
+        await self.rooms.stop()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -1167,8 +1185,8 @@ class HermesAppAdapter(BasePlatformAdapter):
             return await self.memory_inbox.answer(prompt_id, choice)
         if prompt["kind"] == group_tools.PLAN_KIND:  # a group's plan card: approve | revise (+ text)
             return await self.group_tools.answer_plan(prompt, choice, text)
-        if prompt["kind"] == group_tools.PROPOSAL_KIND:  # a group proposal: create (+ edited line-up) | dismiss
-            return await self.group_tools.answer_proposal(prompt, choice, text)
+        if prompt["kind"] == group_tools.PROPOSAL_KIND:  # a group proposal: create (refused by now) | dismiss
+            return await self.group_tools.answer_proposal(prompt, choice)
         if prompt["state"] != "open" or prompt_id in self._answering:
             return "closed", public_prompt(prompt)
         if prompt["kind"] == "approval":
