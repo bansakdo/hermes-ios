@@ -123,13 +123,11 @@ class GroupRunner:
 
     # -- owner messages -----------------------------------------------------------------------------------------
 
-    async def user_message(self, group_chat_id: str, text: str, client_msg_id: str | None, *,
-                           to_facilitator: bool = False) -> dict:
+    async def user_message(self, group_chat_id: str, text: str, client_msg_id: str | None) -> dict:
         """Store the owner's message in the group and hand it on: ``@<member> …`` straight to that member's lane (the
         facilitator is not woken), anything else to the facilitator, as a new request when none is running, else as
         part of the running one (counts carry on). A repeated ``client_msg_id`` returns the stored row and does
-        nothing. ``to_facilitator``: always the facilitator, even after a leading ``@<member>`` (a proposed group's
-        brief). KeyError for an unknown group."""
+        nothing. KeyError for an unknown group."""
         if client_msg_id is not None:
             existing = self.store.get_message_by_client_msg_id(client_msg_id)
             if existing is not None:
@@ -148,7 +146,7 @@ class GroupRunner:
         g = self.store.get_group(group_chat_id)
         if g is None:
             return msg
-        mention = None if to_facilitator else self._mention(text, g)
+        mention = self._mention(text, g)
         if mention is not None:
             member, rest = mention
             await self._direct(group_chat_id, member, rest)

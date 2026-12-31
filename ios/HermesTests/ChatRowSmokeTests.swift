@@ -166,7 +166,7 @@ final class ChatRowSmokeTests: XCTestCase {
         inbox.apply(.promptCreated(proposal()))
         let card = row(message("gp", .assistant, "그룹을 제안했어요", promptId: "p_g"))
         let open = render(card)
-        XCTAssertGreaterThan(open, 150, "제목·구성·요청·버튼 셋")
+        XCTAssertGreaterThan(open, 150, "제목·구성·요청·버튼")
         var answered = proposal()
         answered.state = "answered"
         answered.answer = "create"

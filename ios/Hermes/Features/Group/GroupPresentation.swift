@@ -1,14 +1,14 @@
-// 구현 목적: 그룹 대화의 표시 규칙(구성 줄, 요청 상태, @멤버 지정, 만들기 검증, 문구)을 화면에서 떼어 낸 순수 함수.
+// 구현 목적: 그룹 대화의 표시 규칙(구성 줄, 요청 상태, @멤버 지정, 고치기 검증, 문구)을 화면에서 떼어 낸 순수 함수.
 import Foundation
 
 enum GroupPresentation {
-    static let composerPlaceholder = "진행자에게 · @로 멤버 지정"
+    static let composerPlaceholder = "진행자에게  @로 멤버 지정"
     static let minMembers = 1
     static let maxMembers = 5
 
-    /// `기본·dev·ops`: 진행자 먼저, 이름을 모르면 프로필 id.
+    /// `기본  dev  ops`: 진행자 먼저, 이름을 모르면 프로필 id.
     static func memberLine(_ g: GroupInfo, names: [String: String]) -> String {
-        ([g.facilitator] + g.members).map { names[$0] ?? $0 }.joined(separator: "·")
+        ([g.facilitator] + g.members).map { names[$0] ?? $0 }.joined(separator: "  ")
     }
 
     /// 요청이 도는 동안의 상태 문구. 쉬는 중(idle)이나 모르는 값은 nil.
@@ -37,7 +37,7 @@ enum GroupPresentation {
         return best?.id
     }
 
-    /// 만들기·고치기 입력 검증. 통과하면 nil.
+    /// 고치기 입력 검증. 통과하면 nil.
     static func validate(facilitator: String?, members: [String]) -> String? {
         guard let facilitator, !facilitator.isEmpty else { return "진행자 선택 필요" }
         guard (minMembers...maxMembers).contains(members.count) else { return "멤버 1~5명" }
@@ -53,13 +53,12 @@ enum GroupPresentation {
 
     static let lockedText = "진행 중에는 바꿀 수 없음"
     static let planConfirmNote = "켜면 진행자가 계획을 올리고, 승인 전에는 의견만 내고 바꾸지 않음"
-    static let createFailedText = "만들기 실패 · 연결 확인 필요"
-    static let saveFailedText = "저장 실패 · 연결 확인 필요"
+    static let saveFailedText = "저장 실패\n연결 확인 필요"
     static let planRevise = "고치기"
     static let planApprove = "이대로 진행"
     static let revisePlaceholder = "수정 의견"
     static let reviseTitle = "계획 고치기"
-    static let reviseSendFailed = "전송 실패 · 연결 확인 필요"
+    static let reviseSendFailed = "전송 실패\n연결 확인 필요"
 
     /// 프로필 id → 표시 이름. 기본 프로필은 `default` 키.
     static func names(_ profiles: [ProfileSummary]) -> [String: String] {
@@ -80,9 +79,9 @@ enum GroupPresentation {
     /// 요청이 도는 중인지(구성 변경 불가·멈추기 가능).
     static func isActive(_ g: GroupInfo?) -> Bool { g.flatMap { stateText($0.requestState) } != nil }
 
-    /// 목록 둘째 줄: `기본·dev·ops`, 요청이 돌면 뒤에 상태.
+    /// 목록 둘째 줄: `기본  dev  ops`, 요청이 돌면 뒤에 상태.
     static func rowLine(_ g: GroupInfo, names: [String: String]) -> String {
-        [memberLine(g, names: names), stateText(g.requestState)].compactMap { $0 }.joined(separator: " · ")
+        [memberLine(g, names: names), stateText(g.requestState)].compactMap { $0 }.joined(separator: "   ")
     }
 
     /// `group_ask` 도구 인자(JSON)의 member. 읽을 수 없으면 nil.
@@ -112,12 +111,12 @@ enum GroupPresentation {
     }
 
     /// 서버 실패를 화면 문구로. 구성 변경 중 409는 잠금 문구, 400은 서버가 준 사유.
-    static func failureText(_ error: Error, creating: Bool) -> String {
+    static func failureText(_ error: Error) -> String {
         switch error {
         case APIError.conflict: return lockedText
         case APIError.badRequest(let reason):
-            return reason.hasPrefix("profile not eligible") ? "멤버 프로필 사용 불가 · 앱 대화 확인 필요" : "입력 확인 필요"
-        default: return creating ? createFailedText : saveFailedText
+            return reason.hasPrefix("profile not eligible") ? "멤버 프로필 사용 불가\n앱 대화 확인 필요" : "입력 확인 필요"
+        default: return saveFailedText
         }
     }
 

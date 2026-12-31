@@ -28,6 +28,20 @@ Before it changes a file it saves a backup as `*.bak-hermes-app-<timestamp>`. Ru
 
 Check it: `curl https://<your-mac>.<your-tailnet>.ts.net/app/health` should return 200.
 
+### Rooms (optional)
+
+The app shows Hermes group rooms (several agents in one chat) that belong to the default profile. To create rooms from the
+app, list the profiles it may invite in `~/.hermes/.env` and restart the gateway:
+
+```bash
+HERMES_APP_ROOM_PROFILES=alpha,beta,gamma
+```
+
+With fewer than two profiles listed, existing rooms still work but the app cannot create one. Room members run with the
+tools their profile allows, so list only profiles whose tools you are happy to use in a group discussion. Creating a room
+or adding a member uses a one-time host-wide gateway ticket, which is dropped right after; everything else uses the default
+profile's own connection.
+
 Plugin tests: `bash scripts/test-plugin.sh` (uses Hermes' bundled Python under `~/.hermes/tools`; override with
 `HPY=/path/to/python3` and `HERMES_SRC=/path/to/hermes-agent`).
 

@@ -2,22 +2,26 @@
 import Foundation
 
 enum ConversationProfileFilter {
-    /// 칩 하나가 가리키는 묶음. raw 값은 UserDefaults에 기억한다(`all`, `default`, `p:<프로필 이름>`).
+    /// 칩 하나가 가리키는 묶음. raw 값은 UserDefaults에 기억한다(`all`, `rooms`, `default`, `p:<프로필 이름>`).
     enum Selection: Hashable {
         case all
+        /// 단체방만.
+        case rooms
         case defaultProfile
         case profile(String)
 
         var raw: String {
             switch self {
             case .all: "all"
+            case .rooms: "rooms"
             case .defaultProfile: "default"
             case .profile(let name): "p:" + name
             }
         }
 
         init(raw: String) {
-            if raw == "default" { self = .defaultProfile }
+            if raw == "rooms" { self = .rooms }
+            else if raw == "default" { self = .defaultProfile }
             else if raw.hasPrefix("p:"), raw.count > 2 { self = .profile(String(raw.dropFirst(2))) }
             else { self = .all }
         }
@@ -27,7 +31,7 @@ enum ConversationProfileFilter {
         let selection: Selection
         let title: String
         let count: Int
-        /// 아바타를 그릴 프로필 이름(`전체`·`기본`은 nil).
+        /// 아바타를 그릴 프로필 이름(`전체`·`단체방`·`기본`은 nil).
         let avatarName: String?
         var id: String { selection.raw }
     }
@@ -60,8 +64,8 @@ enum ConversationProfileFilter {
 
     /// 칩 줄: `전체 N`, `기본 N`(있을 때), 대화가 있는 프로필마다 하나. 프로필 순서는 서버 목록 순서를 따르고,
     /// 목록에 없는(지워졌거나 아직 못 받은) 프로필은 그 뒤에 처음 나온 순서로 영문 이름 그대로 보인다(합치지 않는다).
-    /// 기본이 아닌 프로필 대화가 하나도 없으면 칩 줄이 필요 없으므로 빈 배열.
-    static func chips(_ list: [Conversation], profiles: [ProfileSummary]) -> [Chip] {
+    /// 단체방이 있으면 `전체` 뒤에 `단체방 N`. 기본이 아닌 프로필 대화도 단체방도 없으면 칩 줄이 필요 없으므로 빈 배열.
+    static func chips(_ list: [Conversation], profiles: [ProfileSummary], roomCount: Int = 0) -> [Chip] {
         var counts: [String: Int] = [:]
         var firstSeen: [String] = []
         var defaultCount = 0
@@ -73,10 +77,11 @@ enum ConversationProfileFilter {
             default: defaultCount += 1
             }
         }
-        guard !counts.isEmpty else { return [] }
+        guard !counts.isEmpty || roomCount > 0 else { return [] }
         let known = profiles.filter { !$0.isDefault && counts[$0.name] != nil }.map(\.name)
         let unknown = firstSeen.filter { name in !known.contains(name) }
-        var chips = [Chip(selection: .all, title: "전체", count: list.count, avatarName: nil)]
+        var chips = [Chip(selection: .all, title: "전체", count: list.count + roomCount, avatarName: nil)]
+        if roomCount > 0 { chips.append(Chip(selection: .rooms, title: "단체방", count: roomCount, avatarName: nil)) }
         if defaultCount > 0 {
             let title = profiles.first(where: \.isDefault).map { $0.displayName.isEmpty ? "기본" : $0.displayName } ?? "기본"
             chips.append(Chip(selection: .defaultProfile, title: title, count: defaultCount, avatarName: nil))

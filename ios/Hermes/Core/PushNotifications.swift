@@ -13,8 +13,10 @@ enum PushRoute: Equatable, Sendable {
     case chat(String)
     case inbox(String)
     case job(String)
+    /// 단체방(kind `room`): 그 방을 열고, 카드가 있으면 그 카드로 간다.
+    case room(id: String, cardId: String?)
 
-    /// 편지함 항목 > 대화 > 작업 순으로 고른다(작업 결과 알림은 inbox_id와 job_id를 함께 실어 결과 항목을 연다).
+    /// 단체방 알림은 kind로 먼저 가른다. 그 밖에는 편지함 항목 > 대화 > 작업 순으로 고른다(작업 결과 알림은 inbox_id와 job_id를 함께 실어 결과 항목을 연다).
     /// 문자열이 아니거나 비어 있는 값은 없는 것으로 본다. 아무것도 없으면 nil(앱만 연다).
     init?(userInfo: [AnyHashable: Any]) {
         func id(_ key: String) -> String? {
@@ -22,7 +24,9 @@ enum PushRoute: Equatable, Sendable {
             let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return value.isEmpty ? nil : value
         }
-        if let value = id("inbox_id") {
+        if id("kind") == "room", let value = id("room_id") {
+            self = .room(id: value, cardId: id("card_id"))
+        } else if let value = id("inbox_id") {
             self = .inbox(value)
         } else if let value = id("chat_id") {
             self = .chat(value)
@@ -38,6 +42,7 @@ enum PushRoute: Equatable, Sendable {
         case .chat(let id): navigation.openChat(id)
         case .inbox(let id): navigation.openInboxItem(id)
         case .job(let id): navigation.openJob(id)
+        case .room(let id, let cardId): navigation.openRoom(id, cardId: cardId)
         }
     }
 }

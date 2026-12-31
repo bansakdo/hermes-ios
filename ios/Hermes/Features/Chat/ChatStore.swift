@@ -129,6 +129,8 @@ final class ChatStore {
 
     /// inbox·prompt 이벤트를 InboxStore로 넘긴다(앱에서 연결).
     @ObservationIgnored var onInboxEvent: ((ServerEvent) -> Void)?
+    /// 단체방 이벤트를 RoomStore로 넘긴다(앱에서 연결).
+    @ObservationIgnored var onRoomEvent: ((ServerEvent) -> Void)?
     /// WS가 연결될 때마다 resync 뒤에 부른다(앱에서 InboxStore.refresh를 연결).
     @ObservationIgnored var onConnected: (() async -> Void)?
     /// 메시지가 들어오거나 바뀐 뒤(WS·POST 응답·resync 모두), 입력 중 표시가 켜지거나 꺼진 뒤, `typing.stopped`가 온 뒤 부른다.
@@ -855,21 +857,6 @@ final class ChatStore {
 
     // MARK: - 그룹
 
-    /// 그룹 만들기. 성공하면 목록에 넣고 대화를 돌려준다. 실패하면 화면에 보일 사유 문구(배너는 쓰지 않는다).
-    func createGroup(title: String, facilitator: String, members: [String], planConfirm: Bool) async -> Result<Conversation, GroupFailure> {
-        do {
-            let conv = try await api.createGroup(title: title, facilitator: facilitator, members: members, planConfirm: planConfirm)
-            if !conversations.contains(where: { $0.chatId == conv.chatId }) {
-                conversations = Self.listOrder([conv] + conversations)
-            }
-            noteSuccess()
-            return .success(conv)
-        } catch {
-            noteFailure(error)
-            return .failure(GroupFailure(text: GroupPresentation.failureText(error, creating: true)))
-        }
-    }
-
     /// 그룹 고치기(바꾼 필드만 보낸다). 성공하면 목록의 그 행을 서버 값으로 맞춘다.
     func updateGroup(_ chatId: String, title: String?, facilitator: String?, members: [String]?,
                      planConfirm: Bool?) async -> Result<Conversation, GroupFailure> {
@@ -884,7 +871,7 @@ final class ChatStore {
             return .success(conv)
         } catch {
             noteFailure(error)
-            return .failure(GroupFailure(text: GroupPresentation.failureText(error, creating: false)))
+            return .failure(GroupFailure(text: GroupPresentation.failureText(error)))
         }
     }
 
@@ -1425,6 +1412,8 @@ final class ChatStore {
             break
         case .inboxCreated, .inboxRead, .inboxUnread, .inboxDeleted, .promptCreated, .promptResolved, .promptUpdated:
             onInboxEvent?(event)
+        case .roomUpdated, .roomDeleted, .roomsStatus:
+            onRoomEvent?(event)
         case .unknown:
             break
         }
@@ -1652,7 +1641,7 @@ final class ProgressThrottle: @unchecked Sendable {
     }
 }
 
-/// 그룹 만들기·고치기 실패: 시트 안에 보일 문구.
+/// 그룹 고치기 실패: 시트 안에 보일 문구.
 struct GroupFailure: Error, Equatable {
     let text: String
 }

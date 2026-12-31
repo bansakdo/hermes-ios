@@ -21,6 +21,7 @@ from .models import public_settings
 from .profiles import AVATAR_MAX_BYTES, ProfileError, ProfilesService, validated_name
 from .tool_mcp import McpService
 from .tool_plugins import PluginsService
+from .room_routes import ROUTES as _ROOM_ROUTES
 from .tool_routes import _TOOLS_MCP, _TOOLS_PLUGINS, ROUTES as _TOOL_ROUTES
 from .store import DISPATCH_QUEUED, MAX_ATTACHMENTS, public_attachment
 
@@ -319,15 +320,7 @@ def _group_or_none(store, chat_id: str):
 
 
 async def create_group(request: web.Request) -> web.Response:
-    adapter = request.app[_ADAPTER]
-    body = await _json_body(request)
-    conv, error = await group.create_group(adapter, body.get("title"), body.get("facilitator"), body.get("members"),
-                                           body.get("plan_confirm", True))
-    if error == group.PROFILES_UNAVAILABLE:
-        return web.json_response({"error": error}, status=500)
-    if error:
-        return _bad_request(error)
-    return web.json_response(_public_conversation(conv), status=201)
+    return web.json_response({"error": group.REPLACED}, status=410)
 
 
 async def get_group(request: web.Request) -> web.Response:
@@ -482,8 +475,7 @@ async def answer_prompt(request: web.Request) -> web.Response:
     if not isinstance(value, str) or (field == "text" and not value.strip()):
         return _bad_request(f"{field} is required")
     answer = {field: value}
-    # group_plan revise: optional words for the facilitator; group_proposal create: an optional edited line-up (JSON)
-    if prompt["kind"] in ("group_plan", "group_proposal"):
+    if prompt["kind"] == "group_plan":  # revise: optional words for the facilitator
         if body.get("text") is not None and not isinstance(body.get("text"), str):
             return _bad_request("text must be a string")
         answer["text"] = body.get("text")
@@ -493,10 +485,8 @@ async def answer_prompt(request: web.Request) -> web.Response:
     if status == "not_found":
         return _not_found()
     if status == "invalid":
-        if prompt["kind"] == "group_proposal" and value == "create" and answer.get("text") is not None:
-            return _bad_request("invalid text")
         return _bad_request(f"invalid {field}")
-    # a memory approval core refused, a proposed group that cannot be made: the card stays open with the reason
+    # a memory approval core refused, a proposed group (no longer made): the card stays open with the reason
     if status == "failed":
         return web.json_response({"error": result["payload"].get("error") or "failed", "prompt": result}, status=422)
     error = "expired" if status == "expired" else "already resolved"
@@ -1929,7 +1919,7 @@ def build_app(adapter, token: str, profiles: ProfilesService | None = None) -> w
         ("PUT", "/devices/{token}/settings", put_device_settings),
         ("DELETE", "/devices/{token}", delete_device),
         ("GET", "/ws", ws_handler),
-    ] + _TOOL_ROUTES
+    ] + _TOOL_ROUTES + _ROOM_ROUTES
     for prefix in ("", _PREFIX):
         for method, path, handler in routes:
             app.router.add_route(method, prefix + path, handler)

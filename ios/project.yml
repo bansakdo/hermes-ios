@@ -98,6 +98,7 @@ targets:
     platform: iOS
     sources:
       - path: HermesUITests
+      - path: HermesTests/RoomFixtures.swift  # 단위 테스트가 검사한 단체방 응답을 캡처 테스트의 가짜 서버도 쓴다
     dependencies:
       - target: Hermes
     settings:

@@ -345,10 +345,6 @@ final class InboxStore {
             // 기억 카드: 코어가 거절해 카드는 열린 채 payload.error로 돌아온다. 읽음 처리하지 않는다.
             if let p { update(p) } else { answerErrors[promptId] = Self.answerFailedText }
             return false
-        } catch APIError.badRequest(let reason) where prompts[promptId]?.kind == "group_proposal" {
-            // 고친 구성이 서버 검증에 걸림(멤버 자격 상실 등): 시트에 사유를 보인다. 카드는 열린 채.
-            answerErrors[promptId] = GroupPresentation.failureText(APIError.badRequest(reason), creating: true)
-            return false
         } catch {
             answerErrors[promptId] = Self.answerFailedText
             return false
@@ -357,15 +353,6 @@ final class InboxStore {
             await markRead(item.id)
         }
         return ok
-    }
-
-    /// 그룹 제안 카드에 `create`로 답한다(lineupJSON: 고친 구성, 없으면 카드 그대로). 성공하면 만들어진 그룹의 chat_id.
-    /// 실패하면 카드는 열린 채이고(이미 처리됐으면 닫힌 채) 사유 문구를 돌려준다.
-    func createProposal(_ promptId: String, lineupJSON: String? = nil) async -> Result<String, GroupFailure> {
-        if await answer(promptId, choice: "create", text: lineupJSON), let chatId = prompts[promptId]?.payload.groupChatId {
-            return .success(chatId)
-        }
-        return .failure(GroupFailure(text: GroupProposalText.failureText(prompts[promptId], sendError: answerErrors[promptId])))
     }
 
     /// 후속 대화를 만들고 그 chat_id를 돌려준다. 실패하면 nil이고 followupErrors에 남긴다.

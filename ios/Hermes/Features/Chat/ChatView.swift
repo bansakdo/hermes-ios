@@ -41,6 +41,8 @@ struct ChatView: View {
     /// Duo 안쪽 화면 세로의 오른쪽 칸 맨 아래 화면이면 제목 줄 왼쪽의 `채팅 목록` 원 동작(ChatListTitleRow).
     @Environment(\.chatListButtonAction) private var listButtonAction
     @Environment(InboxStore.self) private var inbox
+    @Environment(RoomStore.self) private var rooms
+    @Environment(AppSettings.self) private var settings
     @Environment(AppNavigation.self) private var navigation
     @Environment(SpeechReader.self) private var speech
     @Environment(VoiceCallController.self) private var calls
@@ -55,7 +57,6 @@ struct ChatView: View {
     @State private var titleAtEditStart = ""
     @State private var deleting: Conversation?
     @State private var showGroupInfo = false
-    @State private var showNewGroup = false
     /// `다른 프로필로 이어 가기` 시트.
     @State private var showHandoff = false
     /// `고치기`를 눌러 입력창에서 수정 의견을 받는 계획 카드(prompt id).
@@ -309,9 +310,8 @@ struct ChatView: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewHeight = $0 }
         .deleteConfirmation($deleting) { _ in deleteConversation() }
-        .modifier(GroupChatSheets(showNewGroup: $showNewGroup, showInfo: $showGroupInfo, revisingPlan: $revisingPlan,
-                                  conversation: conversation,
-                                  onCreated: { navigation.openChat($0) }, onDeleted: { popToList() }))
+        .modifier(GroupChatSheets(showInfo: $showGroupInfo, revisingPlan: $revisingPlan,
+                                  conversation: conversation, onDeleted: { popToList() }))
         .modifier(HandoffSheetModifier(isPresented: $showHandoff, conversation: conversation) { handedOff($0) })
         .task(id: chatId) {
             // 홈에서 온 보내기 요청은 대상 화면이 한 번만, 대화를 열기 전에 바로 가져가 보낸다(화면 수명과 무관하게 끝까지 간다).
@@ -740,13 +740,6 @@ struct ChatView: View {
                     .accessibilityIdentifier("chat.secretEnd")
             }
         }
-        if chatId == nil, store.profileChatSupported, !isSecret {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("그룹", systemImage: "person.2") { showNewGroup = true }
-                    .tint(Theme.primary)
-                    .accessibilityIdentifier("chat.newGroup")
-            }
-        }
         if let conversation {
             if editingTitle {
                 ToolbarItem(placement: .topBarLeading) {
@@ -935,7 +928,13 @@ struct ChatView: View {
     /// 그래도 모자랄 때만 프로필 이름을 줄인다(layoutPriority).
     private var newChatChips: some View {
         HStack(spacing: 8) {
-            ProfileChipButton(selection: $newChatProfile).layoutPriority(1)
+            ProfileChipButton(selection: $newChatProfile, hasAttachments: !attachments.isEmpty || preparingAttachments > 0) { room in
+                // 적던 글은 새 방의 입력창으로 옮긴다.
+                if !draft.isEmpty { rooms.drafts[room.roomId] = RoomDraft(text: draft, fixed: .init()) }
+                settings.chatProfileFilter = ConversationProfileFilter.Selection.all.raw  // 돌아왔을 때 새 방이 보이게
+                navigation.openRoom(room.roomId)
+            }
+            .layoutPriority(1)
             NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
         }
         .padding(.bottom, typeSize.isAccessibilitySize ? 6 : 0)  // 큰 글씨는 칩이 눌림 영역을 거의 채워 입력창에 붙는다
@@ -1746,21 +1745,16 @@ private struct GroupWaitLine: View {
     }
 }
 
-/// 그룹 화면의 시트들(새 그룹·그룹 정보)과, 계획이 닫히면 수정 의견 입력을 거두는 감시. 본문 body가 너무 길어지지 않게 따로 둔다.
+/// 그룹 화면의 정보 시트와, 계획이 닫히면 수정 의견 입력을 거두는 감시. 본문 body가 너무 길어지지 않게 따로 둔다.
 private struct GroupChatSheets: ViewModifier {
-    @Binding var showNewGroup: Bool
     @Binding var showInfo: Bool
     @Binding var revisingPlan: String?
     let conversation: Conversation?
-    let onCreated: (String) -> Void
     let onDeleted: () -> Void
     @Environment(InboxStore.self) private var inbox
 
     func body(content: Content) -> some View {
         content
-            .sheet(isPresented: $showNewGroup) {
-                NewGroupSheet(onCreated: onCreated).presentationBackground(Theme.bg)
-            }
             .sheet(isPresented: $showInfo) {
                 if let conversation {
                     GroupInfoView(conversation: conversation, onDeleted: onDeleted).presentationBackground(Theme.bg)

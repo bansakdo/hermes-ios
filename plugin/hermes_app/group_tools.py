@@ -1,12 +1,10 @@
 """A group chat's facilitator tools (``group_ask``, ``group_plan``, ``group_finish``), its plan approval card and the
-pre-approval write block; and ``group_propose``, with which an ordinary app chat's agent proposes a group (a card the
-owner answers).
+pre-approval write block. New groups are no longer made (hosted rooms replaced them); the ones there are keep working.
 
 Core loads this plugin once per profile, so every profile's copy registers the tools; a call reaches the serving
 adapter the way the tool-card hooks do (``_hook_adapters``) and runs on that adapter's loop. Core v0.23.4 cannot hide
 a tool per conversation, so each handler checks its caller instead: only a hermes-app turn in the lane of the group's
-current facilitator gets through, everything else gets ``{"error": ONLY_FACILITATOR}`` (``group_propose``: only a
-hermes-app turn in an ordinary conversation, else ``{"error": ONLY_APP_CHAT}``).
+current facilitator gets through, everything else gets ``{"error": ONLY_FACILITATOR}``.
 """
 import asyncio
 import concurrent.futures
@@ -28,15 +26,8 @@ PLAN_KIND = "group_plan"
 PLAN_TITLE = "계획 확인: {name}"
 PLAN_CHOICES = ("approve", "revise")
 CALL_TIMEOUT_S = 60.0
-PROPOSE = "group_propose"
-ONLY_APP_CHAT = "Hermes 앱 일반 대화 전용"
 PROPOSAL_KIND = "group_proposal"
-PROPOSAL_TITLE = "그룹 제안: {name}"
 PROPOSAL_CHOICES = ("create", "dismiss")
-PROPOSAL_FIELDS = ("title", "facilitator", "members", "plan_confirm")  # what an edited ``create`` may replace
-BRIEF_MAX = 4000
-FROM_CHAT_TEXT = "이전 대화에서 넘어온 요청"  # the group's first line
-TO_GROUP_TEXT = "그룹으로 이어감"  # the original conversation's line, linked to the group
 
 # Tools that change something outside the conversation, blocked in every lane of a plan-confirm group until this
 # request's plan is approved (core registration names; memory's and skill_manage's actions all write). Core v0.23.4
@@ -92,26 +83,7 @@ _FINISH = {
         "required": ["summary"],
     },
 }
-_PROPOSE = {
-    "name": PROPOSE,
-    "description": ("Hermes 앱 일반 대화 전용. 여러 프로필이 함께 할 그룹 채팅을 제안한다: 사용자가 카드에서 확인해야 "
-                    "만들어지고, 그 그룹의 진행자가 brief를 첫 요청으로 받는다. 바로 돌아온다. 자격 없는 프로필이면 "
-                    "eligible 목록에서 다시 고른다."),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "title": {"type": "string", "description": "그룹 이름 (1-80자)"},
-            "facilitator": {"type": "string", "description": "진행자 프로필 이름"},
-            "members": {"type": "array", "items": {"type": "string"},
-                        "description": "멤버 프로필 이름 1-5개 (진행자 제외, 중복 없음)"},
-            "plan_confirm": {"type": "boolean", "description": "실행 전 계획 확인 (기본 true)"},
-            "brief": {"type": "string",
-                      "description": "그룹이 이어받을 요청과 지금까지의 맥락 요약 (1-4000자, 진행자의 첫 요청)"},
-        },
-        "required": ["title", "facilitator", "members", "brief"],
-    },
-}
-SCHEMAS = (_ASK, _PLAN, _FINISH, _PROPOSE)
+SCHEMAS = (_ASK, _PLAN, _FINISH)
 
 logger = logging.getLogger(__name__)
 
@@ -179,21 +151,12 @@ class GroupTools:
         name = (_text(value) or "").lstrip("@")
         return bool(name) and name in (g["facilitator"], self.runner._name(g["facilitator"]))
 
-    def app_chat(self, chat_id) -> dict | None:
-        """The ordinary conversation (not a group, not a lane) ``chat_id`` is, else None. A store read."""
-        if not isinstance(chat_id, str) or not chat_id:
-            return None
-        conv = self.store.get_conversation(chat_id)
-        return conv if conv is not None and not conv.get("kind") else None
-
     def _not_member(self, g: dict) -> dict:
         return {"error": "그룹 멤버 아님", "members": list(g["members"])}
 
     # -- tools (on the adapter's loop) --------------------------------------------------------------------------
 
     async def call(self, name: str, chat_id: str, args) -> dict:
-        if name == PROPOSE:
-            return await self._propose(chat_id, args if isinstance(args, dict) else {})
         g = self.facilitator_group(chat_id)
         if g is None:
             return {"error": ONLY_FACILITATOR}
@@ -268,33 +231,6 @@ class GroupTools:
         await self.runner.finish(g["chat_id"], summary)
         return {"ok": True}
 
-    async def _propose(self, chat_id: str, args: dict) -> dict:
-        if self.app_chat(chat_id) is None:
-            return {"error": ONLY_APP_CHAT}
-        title, facilitator, members = args.get("title"), args.get("facilitator"), args.get("members")
-        plan_confirm, brief = args.get("plan_confirm"), args.get("brief")
-        if plan_confirm is None:
-            plan_confirm = True
-        if not isinstance(brief, str) or not 1 <= len(brief.strip()) <= BRIEF_MAX:
-            return {"error": f"brief must be 1-{BRIEF_MAX} characters"}
-        summaries, error = await group_rules.check_new(self.adapter, title, facilitator, members, plan_confirm)
-        if error is not None:
-            if error.startswith("profile not eligible:"):
-                return {"error": error, "eligible": group_rules.eligible_profiles(summaries)}
-            return {"error": error}
-        for prompt in self.store.open_prompts(chat_id):  # a newer proposal replaces the waiting one
-            if prompt["kind"] == PROPOSAL_KIND and prompt["id"] not in self.adapter._answering:
-                self.adapter._close_prompt(prompt["id"], "closed")
-        title, brief = title.strip(), brief.strip()
-        payload = {"title": title, "facilitator": facilitator, "members": list(members), "plan_confirm": plan_confirm,
-                   "brief": brief}
-        sent = self.adapter._store_prompt_card(
-            PROPOSAL_KIND, chat_id, PROPOSAL_TITLE.format(name=title), payload, session_key=None,
-            inbox_title=PROPOSAL_TITLE.format(name=title), inbox_body=brief)
-        if not sent.success:  # deleted during the profile read
-            return {"error": ONLY_APP_CHAT}
-        return {"ok": True, "status": "proposed"}
-
     # -- the plan card ------------------------------------------------------------------------------------------
 
     async def answer_plan(self, prompt: dict, choice, text=None) -> tuple[str, dict | None]:
@@ -329,66 +265,24 @@ class GroupTools:
 
     # -- the proposal card ---------------------------------------------------------------------------------------
 
-    async def answer_proposal(self, prompt: dict, choice, text=None) -> tuple[str, dict | None]:
-        """The owner's answer to a proposal card: ``create`` makes the group (``text``: an edited line-up, JSON with
-        any of PROPOSAL_FIELDS) and hands the brief to its facilitator, ``dismiss`` makes nothing. ``ok`` (a created
-        group's chat id in ``payload.group_chat_id``), ``closed`` for an answered card, ``invalid`` for another choice
-        or a bad edit, ``failed`` when the group cannot be made (``payload.error``, the card stays open, published as
-        ``prompt.updated``)."""
+    async def answer_proposal(self, prompt: dict, choice) -> tuple[str, dict | None]:
+        """The owner's answer to a proposal card left from before the hosted rooms: ``dismiss`` closes it (``ok``),
+        ``create`` is ``failed`` (REPLACED in ``payload.error``, the card stays open, published as
+        ``prompt.updated``). ``closed`` for an answered card, ``invalid`` for another choice."""
         prompt_id = prompt["id"]
-        if prompt["state"] != "open" or prompt_id in self.adapter._answering:
+        if prompt["state"] != "open":
             return "closed", public_prompt(prompt)
         if choice not in PROPOSAL_CHOICES:
             return "invalid", public_prompt(prompt)
-        payload = {k: v for k, v in prompt["payload"].items() if k != "error"}
-        lineup = {k: payload.get(k) for k in PROPOSAL_FIELDS}
-        if choice == "create" and text is not None:
-            try:
-                edited = json.loads(text)
-            except (TypeError, ValueError):
-                return "invalid", public_prompt(prompt)
-            if not isinstance(edited, dict):
-                return "invalid", public_prompt(prompt)
-            lineup.update({k: edited[k] for k in PROPOSAL_FIELDS if k in edited})
-        self.adapter._answering.add(prompt_id)  # claimed: a concurrent answer now sees "closed"
-        try:
-            if choice == "dismiss":
-                closed = self.adapter._close_prompt(prompt_id, "answered", choice)
-                if closed is None:
-                    return "closed", public_prompt(self.store.get_prompt(prompt_id) or prompt)
-                return "ok", public_prompt(closed)
-            conv, error = await group_rules.create_group(self.adapter, lineup["title"], lineup["facilitator"],
-                                                         lineup["members"], lineup["plan_confirm"])
-            if error is not None:
-                failed = {**prompt, "payload": {**payload, "error": error}}
-                updated = public_prompt(self.store.update_prompt_payload(prompt_id, failed["payload"]) or failed)
-                self.adapter.hub.publish({"type": "prompt.updated", "data": updated})  # other clients see the reason
-                return "failed", updated
-            group = conv["chat_id"]
-            # The card closes first: from here on it cannot make a second group, whatever happens next. It shows the
-            # line-up actually created (an edit included).
-            answered = {**payload, **lineup, "title": lineup["title"].strip(), "group_chat_id": group}
-            self.store.update_prompt_payload(prompt_id, answered)
+        if choice == "dismiss":
             closed = self.adapter._close_prompt(prompt_id, "answered", choice)
-            if closed is None:  # the original conversation (and the card with it) was deleted meanwhile
-                self.store.resolve_inbox_for_prompt(prompt_id)
-                closed = {**prompt, "payload": answered, "state": "answered", "answer": choice}
-            await self._hand_over(prompt["chat_id"], group, payload["brief"])
+            if closed is None:
+                return "closed", public_prompt(self.store.get_prompt(prompt_id) or prompt)
             return "ok", public_prompt(closed)
-        finally:
-            self.adapter._answering.discard(prompt_id)
-
-    async def _hand_over(self, origin: str, group: str, brief: str) -> None:
-        """The new group's first request is the brief (the owner's message, the facilitator's turn); the original
-        conversation, when it is still there, gets a line leading to the group."""
-        self.runner._line(group, FROM_CHAT_TEXT)
-        try:
-            await self.runner.user_message(group, brief, None, to_facilitator=True)
-        except Exception as exc:
-            logger.warning("hermes-app: proposed group's first request failed (%s)", type(exc).__name__)
-        msg = self.store.add_message(origin, "system", TO_GROUP_TEXT, link_chat_id=group)
-        if msg is not None:  # None: the original conversation is gone
-            self.adapter.hub.publish({"type": "message.created", "data": msg})
+        failed = {**prompt, "payload": {**prompt["payload"], "error": group_rules.REPLACED}}
+        updated = public_prompt(self.store.update_prompt_payload(prompt_id, failed["payload"]) or failed)
+        self.adapter.hub.publish({"type": "prompt.updated", "data": updated})  # other clients see the reason
+        return "failed", updated
 
     # -- pre-approval write block (core's pre_tool_call, in core's tool thread) ---------------------------------
 
@@ -424,7 +318,7 @@ def _running_loop():
 
 
 def _dispatch(name: str, args, adapters) -> dict:
-    refused = {"error": ONLY_APP_CHAT if name == PROPOSE else ONLY_FACILITATOR}
+    refused = {"error": ONLY_FACILITATOR}
     if get_session_env("HERMES_SESSION_PLATFORM") != PLATFORM:
         return refused
     chat_id = get_session_env("HERMES_SESSION_CHAT_ID") or ""
@@ -432,7 +326,7 @@ def _dispatch(name: str, args, adapters) -> dict:
         tools, loop = getattr(adapter, "group_tools", None), getattr(adapter, "_loop", None)
         if tools is None or loop is None or loop.is_closed():
             continue
-        if (tools.app_chat(chat_id) if name == PROPOSE else tools.facilitator_group(chat_id)) is None:
+        if tools.facilitator_group(chat_id) is None:
             continue
         if _running_loop() is loop:  # waiting here would stall the loop the call needs
             return {"error": "도구 실행 실패"}
@@ -456,7 +350,7 @@ def _handler(name: str, adapters):
 
 
 def register_tools(ctx, adapters) -> None:
-    """Register the four tools in TOOLSET (never overriding a tool of the same name). ``adapters``: the hook
+    """Register the three tools in TOOLSET (never overriding a tool of the same name). ``adapters``: the hook
     adapter list of this copy of the plugin."""
     for schema in SCHEMAS:
         ctx.register_tool(name=schema["name"], toolset=TOOLSET, schema=schema, handler=_handler(schema["name"], adapters),

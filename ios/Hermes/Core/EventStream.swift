@@ -26,6 +26,11 @@ enum ServerEvent: Equatable {
     case conversationTitle(chatId: String, title: String)
     /// 그룹 요청 상태가 바뀌었다(idle | running | awaiting_plan | executing).
     case groupUpdated(chatId: String, requestState: String)
+    /// 단체방 요약이 바뀌었다. 열린 방이면 앱이 카드를 다시 읽는다.
+    case roomUpdated(Room)
+    case roomDeleted(id: String)
+    /// 단체방 연결 상태·만들기 권한이 바뀌었다.
+    case roomsStatus(RoomsStatus)
     case unknown
 }
 
@@ -152,6 +157,13 @@ final class EventStream: @unchecked Sendable {
         case "conversation.title":
             struct D: Decodable { var chatId: String; var title: String }
             return (try? decoder.decode(Wrapped<D>.self, from: data)).map { .conversationTitle(chatId: $0.data.chatId, title: $0.data.title) } ?? .unknown
+        case "room.updated":
+            return (try? decoder.decode(Wrapped<Room>.self, from: data)).map { .roomUpdated($0.data) } ?? .unknown
+        case "room.deleted":
+            struct D: Decodable { var roomId: String }
+            return (try? decoder.decode(Wrapped<D>.self, from: data)).map { .roomDeleted(id: $0.data.roomId) } ?? .unknown
+        case "rooms.status":
+            return (try? decoder.decode(Wrapped<RoomsStatus>.self, from: data)).map { .roomsStatus($0.data) } ?? .unknown
         case "group.updated":
             struct D: Decodable { var chatId: String; var requestState: String }
             return (try? decoder.decode(Wrapped<D>.self, from: data)).map { .groupUpdated(chatId: $0.data.chatId, requestState: $0.data.requestState) } ?? .unknown

@@ -103,9 +103,6 @@ final class FakeAPI: HermesAPI {
     }
     var groupResult: Result<Conversation, APIError> = .failure(.notFound)
     private(set) var groupCalls: [String] = []
-    func createGroup(title: String, facilitator: String, members: [String], planConfirm: Bool) async throws -> Conversation {
-        groupCalls.append("create"); return try groupResult.get()
-    }
     func updateGroup(chatId: String, title: String?, facilitator: String?, members: [String]?, planConfirm: Bool?) async throws -> Conversation {
         groupCalls.append("update:\(chatId)"); return try groupResult.get()
     }

@@ -251,6 +251,21 @@ class PushServiceTest(unittest.IsolatedAsyncioTestCase):
             "reply", "t", "b", thread_id="x", extra={}, filter=_all)
         self.assertEqual(sender.calls, [])
 
+    async def test_claim_is_asked_per_device_right_before_its_send(self):
+        self.store.upsert_device(TOKEN_A, "sandbox", {})
+        self.store.upsert_device(TOKEN_B, "sandbox", {})
+        self.store.upsert_device("c" * 64, "sandbox", {"replies": False})
+        sender, asked = FakeSender(), []
+
+        def claim(token):
+            asked.append((token, len(sender.calls)))
+            return token != TOKEN_A
+
+        await PushService(CONFIG, self.store, sender=sender).send(
+            "room", "t", "b", thread_id="x", extra={}, filter=lambda s: s["replies"], claim=claim)
+        self.assertEqual([t for t, _ in asked], [d["token"] for d in self.store.list_devices()][:2])
+        self.assertEqual([token for _, token, _ in sender.calls], [TOKEN_B])
+
     async def test_per_device_preview_badge_and_filter(self):
         self.store.add_inbox_item("cron", "x", "y")
         self.store.upsert_device(TOKEN_A, "sandbox", {})
