@@ -3,23 +3,15 @@ import logging
 
 from aiohttp import web
 
+from .http_common import adapter_of, json_body
 from .room_gateway import GatewayError
 from .room_relay import RoomError, RoomRelay
 
 logger = logging.getLogger(__name__)
 
 
-def _server_module():
-    from . import server  # late import: server imports this module for ROUTES
-    return server
-
-
 def _rooms(request: web.Request) -> RoomRelay:
-    return _server_module()._adapter_of(request).rooms
-
-
-async def _body(request: web.Request) -> dict:
-    return await _server_module()._json_body(request)
+    return adapter_of(request).rooms
 
 
 def _route(handler):
@@ -55,12 +47,12 @@ async def get_room(request, rooms, room_id):
 
 @_route
 async def create_room(request, rooms, room_id):
-    return web.json_response(await rooms.create_room(await _body(request)), status=201)
+    return web.json_response(await rooms.create_room(await json_body(request)), status=201)
 
 
 @_route
 async def patch_room(request, rooms, room_id):
-    return web.json_response(await rooms.update_room(room_id, await _body(request)))
+    return web.json_response(await rooms.update_room(room_id, await json_body(request)))
 
 
 @_route
@@ -71,7 +63,7 @@ async def delete_room(request, rooms, room_id):
 
 @_route
 async def post_message(request, rooms, room_id):
-    return web.json_response(rooms.post_message(room_id, await _body(request)), status=202)
+    return web.json_response(rooms.post_message(room_id, await json_body(request)), status=202)
 
 
 @_route
@@ -100,25 +92,25 @@ async def stop_room(request, rooms, room_id):
 
 @_route
 async def retry_task(request, rooms, room_id):
-    await rooms.settle_task(room_id, request.match_info["task_id"], "retry", await _body(request))
+    await rooms.settle_task(room_id, request.match_info["task_id"], "retry", await json_body(request))
     return _accepted()
 
 
 @_route
 async def discard_task(request, rooms, room_id):
-    await rooms.settle_task(room_id, request.match_info["task_id"], "discard", await _body(request))
+    await rooms.settle_task(room_id, request.match_info["task_id"], "discard", await json_body(request))
     return _accepted()
 
 
 @_route
 async def approve(request, rooms, room_id):
-    await rooms.approve(room_id, await _body(request))
+    await rooms.approve(room_id, await json_body(request))
     return web.json_response({"ok": True})
 
 
 @_route
 async def viewing(request, rooms, room_id):
-    rooms.set_viewing(room_id, (await _body(request)).get("viewing"))
+    rooms.set_viewing(room_id, (await json_body(request)).get("viewing"))
     return web.Response(status=204)
 
 

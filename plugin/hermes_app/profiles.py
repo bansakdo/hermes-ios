@@ -1172,7 +1172,6 @@ class ProfilesService:
 
     @staticmethod
     def _memory_ready():
-        from . import memory
         if not memory.memory_supported():
             raise ProfileError(501, "memory_unsupported")
         return memory
@@ -1406,3 +1405,6 @@ class ProfilesService:
         marker.unlink(missing_ok=True)
         confirmed = _host_done(_host_serve(host, name), "served", name)
         return {"parked": False, "served": confirmed, "confirmed": confirmed}
+
+
+from . import memory  # noqa: E402 -- last: memory imports this module; not in the handler, see http_common
