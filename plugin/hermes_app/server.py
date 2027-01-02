@@ -14,6 +14,8 @@ from aiohttp import WSMsgType, web
 from . import memory
 from . import group
 from . import push
+from . import tts
+from .http_common import ADAPTER as _ADAPTER, adapter_of as _adapter_of, json_body as _json_body
 from .hub import DROPPED
 from .jobs import (INBOX_TARGET, LEGACY_TARGETS, NAME_MAX, PROMPT_MAX, RUNS_DEFAULT, RUNS_MAX, humanize_schedule,
                    job_view, same_schedule, schedule_to_core, schedule_to_spec, split_deliver, target_label)
@@ -54,7 +56,6 @@ _FILE_EXT = {".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markd
 # Executable containers (PE, ELF, Mach-O thin/fat, Java class): refused whatever the name says.
 _EXECUTABLE_MAGIC = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
                      b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
-_ADAPTER = web.AppKey("adapter")
 _TOKEN = web.AppKey("token", str)
 _TASKS = web.AppKey("tasks", set)
 _UNDO_LOCK = web.AppKey("undo_lock", asyncio.Lock)
@@ -84,20 +85,6 @@ async def _auth_middleware(request: web.Request, handler):
     return await handler(request)
 
 
-def _adapter_of(request: web.Request):
-    return request.app[_ADAPTER]
-
-
-async def _json_body(request: web.Request) -> dict:
-    try:
-        body = await request.json()
-    except Exception:
-        raise web.HTTPBadRequest(text='{"error":"invalid json"}', content_type="application/json")
-    if not isinstance(body, dict):
-        raise web.HTTPBadRequest(text='{"error":"invalid json"}', content_type="application/json")
-    return body
-
-
 def _not_found() -> web.Response:
     return web.json_response({"error": "not found"}, status=404)
 
@@ -111,7 +98,7 @@ async def health(request: web.Request) -> web.Response:
 
 
 def _load_system():
-    from . import system
+    from . import system  # late on purpose (psutil may be missing); a reloaded copy only starts its samples anew
     return system
 
 
@@ -128,7 +115,6 @@ def _tts_service(request: web.Request):
 
 
 async def tts_speak(request: web.Request) -> web.Response:
-    from . import tts
     body = await _json_body(request)
     # "format" is accepted but ignored: the response Content-Type, taken from the file core produced, is authoritative.
     text = body.get("text")
@@ -156,7 +142,6 @@ async def tts_get_settings(request: web.Request) -> web.Response:
 
 
 async def tts_put_settings(request: web.Request) -> web.Response:
-    from . import tts
     body = await _json_body(request)
     changes = {k: body[k] for k in ("engine", "voice") if k in body}
     if not changes:
@@ -1832,8 +1817,7 @@ def build_app(adapter, token: str, profiles: ProfilesService | None = None) -> w
     app[_ADAPTER] = adapter
     app[_TOKEN] = token
     app[_TASKS] = set()
-    from .tts import Tts
-    app[_TTS] = Tts(adapter.store.attachments_dir.parent / "tts")
+    app[_TTS] = tts.Tts(adapter.store.attachments_dir.parent / "tts")
     app[_UNDO_LOCK] = asyncio.Lock()
     app[_SOCKETS] = set()
     # One ProfilesService for the profile API and the adapter (pinned conversations validate their settings

@@ -3,6 +3,7 @@ import logging
 
 from aiohttp import web
 
+from .http_common import adapter_of, json_body
 from .profiles import ProfileError
 from .tool_mcp import McpService, ToolError
 from .tool_plugins import PluginsService
@@ -11,11 +12,6 @@ logger = logging.getLogger(__name__)
 
 _TOOLS_MCP = web.AppKey("tools_mcp", McpService)
 _TOOLS_PLUGINS = web.AppKey("tools_plugins", PluginsService)
-
-
-def _server_module():
-    from . import server  # late import: server imports this module for ROUTES
-    return server
 
 
 async def _attempt(call):
@@ -43,7 +39,7 @@ def _target(request: web.Request) -> tuple[str, str]:
 
 
 def _log_event(request: web.Request, title: str, lines: list[str]) -> None:
-    _server_module()._adapter_of(request).log_tool_event(title, "\n".join(lines))
+    adapter_of(request).log_tool_event(title, "\n".join(lines))
 
 
 async def list_mcp(request: web.Request) -> web.Response:
@@ -51,7 +47,7 @@ async def list_mcp(request: web.Request) -> web.Response:
 
 
 async def create_mcp(request: web.Request) -> web.Response:
-    body = await _server_module()._json_body(request)
+    body = await json_body(request)
     name = request.match_info["name"]
     result, failure = await _attempt(_mcp(request).create(name, body))
     if failure is not None:
@@ -77,7 +73,7 @@ async def delete_mcp(request: web.Request) -> web.Response:
 
 
 async def put_mcp_enabled(request: web.Request) -> web.Response:
-    body = await _server_module()._json_body(request)
+    body = await json_body(request)
     name, server = _target(request)
     result, failure = await _attempt(_mcp(request).set_enabled(name, server, body.get("enabled")))
     if failure is not None:
@@ -94,7 +90,7 @@ async def put_mcp_enabled(request: web.Request) -> web.Response:
 
 
 async def put_mcp_tools(request: web.Request) -> web.Response:
-    body = await _server_module()._json_body(request)
+    body = await json_body(request)
     return await _tools_call(_mcp(request).set_tools(*_target(request), body))
 
 
@@ -119,22 +115,22 @@ async def plugin_catalog(request: web.Request) -> web.Response:
 
 
 async def install_plugin(request: web.Request) -> web.Response:
-    body = await _server_module()._json_body(request)
+    body = await json_body(request)
     return await _tools_call(_plugins(request).install(request.match_info["name"], body), status=201)
 
 
 async def put_plugin_enabled(request: web.Request) -> web.Response:
-    body = await _server_module()._json_body(request)
+    body = await json_body(request)
     return await _tools_call(_plugins(request).set_enabled(request.match_info["name"], body))
 
 
 async def put_plugin_env(request: web.Request) -> web.Response:
-    body = await _server_module()._json_body(request)
+    body = await json_body(request)
     return await _tools_call(_plugins(request).save_env(request.match_info["name"], body))
 
 
 async def remove_plugin(request: web.Request) -> web.Response:
-    body = await _server_module()._json_body(request)
+    body = await json_body(request)
     return await _tools_call(_plugins(request).remove(request.match_info["name"], body))
 
 
