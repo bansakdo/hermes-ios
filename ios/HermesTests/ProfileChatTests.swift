@@ -136,22 +136,65 @@ final class ProfileChatStoreTests: XCTestCase {
         XCTAssertEqual(api.sendCalls.map(\.clientMsgId), [localId, localId])
     }
 
-    func testUnavailableChosenProfileIsDroppedSoTheRetryGoesAuto() async throws {
+    func testRejectedChosenProfileIsReportedAndNeverBecomesAuto() async throws {
         await store.loadProfiles()
         api.sendError = .badRequest("profile not available")
-        // 그 사이 앱 대화가 꺼진 프로필: 서버가 거절하고, 다시 받은 목록에서도 고를 수 없다.
         api.profilesList = [defaultProfile, profile("work-dev", appChat: ProfileAppChat(enabled: false, autoRoute: false)), coin]
         let outcome = await store.send(text: "배포", in: nil, profile: "work-dev")
         XCTAssertEqual(outcome, .failed)
-        XCTAssertEqual(api.profilesCalls, 2, "칩을 맞추려고 목록을 다시 받는다")
-        XCTAssertEqual(ProfileChat.keptSelection("work-dev", profiles: store.profiles), nil)
+        XCTAssertEqual(store.lastMutationError, ProfileChat.chosenRejected)
+        XCTAssertEqual(api.profilesCalls, 2, "고를 수 있는 목록을 다시 받는다")
         let localId = try XCTUnwrap(store.messages[ChatStore.draftChatId]?.first?.id)
+        _ = await store.retry(localId)
         api.sendError = nil
-        let retried = await store.retry(localId)
-        XCTAssertEqual(api.sendProfiles, ["work-dev", nil], "다시 보내기는 `자동`")
-        XCTAssertEqual(api.sendCalls.map(\.clientMsgId), [localId, localId])
-        XCTAssertEqual(retried, .sent(chatId: "c_new", messageId: "m_1", autoRouted: nil, profileAuto: nil))
+        _ = await store.retry(localId)
+        XCTAssertEqual(api.sendProfiles, ["work-dev", "work-dev", "work-dev"], "다시 보내도 고른 프로필")
+        XCTAssertEqual(api.sendCalls.map(\.clientMsgId), [localId, localId, localId])
         XCTAssertNil(store.messages[ChatStore.draftChatId]?.first, "초안이 새 대화 화면에 남지 않는다")
+    }
+
+    private func failedDraft(_ error: APIError, text: String = "배포") async throws -> String {
+        api.sendError = error
+        _ = await store.send(text: text, in: nil, profile: "work-dev")
+        api.sendError = nil
+        return try XCTUnwrap(store.messages[ChatStore.draftChatId]?.last?.id)
+    }
+
+    func testRetryAfterARejectionFollowsWhatTheUserChoosesNext() async throws {
+        for next in ["research-dev", "default", nil] {
+            let localId = try await failedDraft(.badRequest("profile not available"))
+            store.rechooseProfile(NewChatChoice(profile: next))
+            _ = await store.retry(localId)
+            XCTAssertEqual(api.sendProfiles.suffix(2), ["work-dev", next])
+        }
+    }
+
+    /// 새로 연 화면의 칩은 `자동`이다: 거기서 모델만 바꿔도 남은 메시지의 프로필은 그대로다.
+    func testChangingOnlyTheModelNeverChangesTheProfileOfARejectedMessage() async throws {
+        let localId = try await failedDraft(.badRequest("profile not available"))
+        store.rechooseModel(NewChatChoice(settings: ChatSettings(model: nil, reasoning: "high")))
+        _ = await store.retry(localId)
+        XCTAssertEqual(api.sendProfiles, ["work-dev", "work-dev"])
+    }
+
+    func testChoosingAProfileLeavesMessagesThatFailedForOtherReasons() async throws {
+        let offline = try await failedDraft(.unreachable)
+        let rejected = try await failedDraft(.badRequest("profile not available"), text: "둘째")
+        store.rechooseProfile(NewChatChoice(profile: "research-dev"))
+        _ = await store.retry(offline)
+        _ = await store.retry(rejected)
+        XCTAssertEqual(api.sendProfiles, ["work-dev", "work-dev", "work-dev", "research-dev"])
+    }
+
+    func testARechosenMessageStopsFollowingTheChipOnceItIsSentAgain() async throws {
+        let localId = try await failedDraft(.badRequest("profile not available"))
+        store.rechooseProfile(NewChatChoice(profile: "research-dev"))
+        api.sendError = .unreachable
+        _ = await store.retry(localId)
+        store.rechooseProfile(NewChatChoice(profile: "default"))
+        api.sendError = nil
+        _ = await store.retry(localId)
+        XCTAssertEqual(api.sendProfiles, ["work-dev", "research-dev", "research-dev"])
     }
 
     func testOtherFailuresKeepTheChosenProfile() async throws {
@@ -240,16 +283,6 @@ final class ProfileChatPresentationTests: XCTestCase {
         XCTAssertEqual(ProfileChat.selectable(list).map(\.name), ["default", "work-dev", "research-dev"])
         XCTAssertEqual(ProfileChat.requestName(defaultProfile), "default")
         XCTAssertEqual(ProfileChat.requestName(ops), "work-dev")
-    }
-
-    func testKeptSelectionDropsAProfileNoLongerSelectable() {
-        let list = [defaultProfile, ops, profile("off-chat", appChat: ProfileAppChat(enabled: false, autoRoute: false))]
-        XCTAssertNil(ProfileChat.keptSelection(nil, profiles: list))
-        XCTAssertEqual(ProfileChat.keptSelection("default", profiles: list), "default")
-        XCTAssertEqual(ProfileChat.keptSelection("work-dev", profiles: list), "work-dev")
-        XCTAssertNil(ProfileChat.keptSelection("off-chat", profiles: list))
-        XCTAssertNil(ProfileChat.keptSelection("deleted-one", profiles: list))
-        XCTAssertEqual(ProfileChat.keptSelection("work-dev", profiles: []), "work-dev", "목록을 아직 못 받음")
     }
 
     @MainActor

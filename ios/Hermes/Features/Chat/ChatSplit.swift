@@ -208,11 +208,31 @@ enum ComposerDraftKey: Hashable {
     case newChat(fromHome: Bool)
 }
 
-/// 입력창 초안(글·첨부). 폭이 바뀌어(한 칸 ⇄ 두 칸) 대화 화면을 새로 만들어도 이어 쓰게 AppNavigation이 들고 있다.
+/// 새 대화에서 고른 프로필·모델. 사용자가 칩에서 고를 때만 바뀐다: 그 프로필을 못 쓰게 돼도 앱이 `자동`으로 되돌리지 않고
+/// 서버가 거절하면 알린다(말없이 다른 프로필로 시작하지 않게).
+struct NewChatChoice: Equatable {
+    /// nil = 자동, "default" = 기본.
+    private(set) var profile: String?
+    /// nil = 고른 프로필의 기본.
+    var settings: ChatSettings?
+
+    init(profile: String? = nil, settings: ChatSettings? = nil) {
+        self.profile = profile
+        self.settings = settings
+    }
+
+    mutating func choose(profile new: String?) {
+        settings = NewChatModel.settings(afterProfileChange: profile, to: new, current: settings)
+        profile = new
+    }
+}
+
+/// 입력창 초안(글·첨부, 새 대화면 고른 프로필·모델도). 폭이 바뀌어(한 칸 ⇄ 두 칸) 대화 화면을 새로 만들어도 이어 쓰게 AppNavigation이 들고 있다.
 struct ComposerDraft: Equatable {
     var text: String
     var attachments: [DraftAttachment] = []
-    var isEmpty: Bool { text.isEmpty && attachments.isEmpty }
+    var choice = NewChatChoice()
+    var isEmpty: Bool { text.isEmpty && attachments.isEmpty && choice == NewChatChoice() }
 }
 
 extension EnvironmentValues {

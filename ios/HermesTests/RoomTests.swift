@@ -566,6 +566,19 @@ final class RoomPresentationTests: XCTestCase {
         XCTAssertEqual(now(draft, [closed, running]), .init(cardId: running.cardId, to: nil))
     }
 
+    /// 골라 둔 프로필이 꺼져 줄이 사라졌으면, 다른 하나를 골라도 안 보이는 그 프로필과의 단체방이 되지 않는다.
+    func testAPickWithoutARowIsDropped() {
+        func summary(_ name: String, enabled: Bool = true) -> ProfileSummary {
+            ProfileSummary(name: name, displayName: "", description: "", isDefault: false, model: nil, provider: nil,
+                           standalone: false, parked: false, served: true, skillCount: 0, cronCount: 0, alias: nil,
+                           appChat: ProfileAppChat(enabled: enabled, autoRoute: false), icon: nil)
+        }
+        let profiles = [summary("a", enabled: false), summary("b"), summary("c")]
+        XCTAssertEqual(P.stillListed(["a", "b"], profiles: profiles), ["b"])
+        XCTAssertEqual(P.toggled(P.stillListed(["a"], profiles: profiles), "b", seatable: ["a", "b", "c"], maxMembers: 6), ["b"])
+        XCTAssertEqual(P.stillListed(["a"], profiles: []), ["a"], "목록을 아직 못 받음")
+    }
+
     func testPickingProfiles() {
         let seats = ["a", "b", "c"]
         func toggled(_ s: [String], _ n: String, max: Int = 6) -> [String] { P.toggled(s, n, seatable: seats, maxMembers: max) }

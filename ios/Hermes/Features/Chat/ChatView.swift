@@ -22,10 +22,8 @@ struct ChatView: View {
     @State private var routeBannerDismissal: Task<Void, Never>?
     /// 방금 답한 ask: 스토어가 지우기 전까지 알림이 다시 뜨지 않게 한다.
     @State private var answeringAsk: String?
-    /// 새 대화에서 고른 프로필(nil = 자동, "default" = 기본). 첫 메시지를 보내면 그 대화에 고정된다.
-    @State private var newChatProfile: String?
-    /// 새 대화에서 고른 모델·추론 강도(nil = 고른 프로필의 기본). 프로필을 바꾸면 기본으로 돌아가고, 첫 메시지와 함께 간다.
-    @State private var newChatSettings: ChatSettings?
+    /// 새 대화에서 고른 프로필과 모델·추론 강도. 첫 메시지와 함께 가서 그 대화에 고정된다.
+    @State private var newChat = NewChatChoice()
     /// 이 화면이 지켜본 마지막 턴의 접기 단계(최종 답변이 나오기 시작할 때 묶음을 접고 답을 보인다).
     @State private var liveFold: TurnGrouping.LiveFold?
     @State private var foldTask: Task<Void, Never>?
@@ -118,7 +116,9 @@ struct ChatView: View {
 
     /// 입력창 초안의 자리(AppNavigation이 든다): 폭이 바뀌어 이 화면을 새로 만들어도 글·첨부가 남는다.
     private var draftKey: ComposerDraftKey { chatId.map { .chat($0) } ?? .newChat(fromHome: backGoesHome) }
-    private var composerDraft: ComposerDraft { ComposerDraft(text: draft, attachments: attachments) }
+    private var composerDraft: ComposerDraft {
+        ComposerDraft(text: draft, attachments: attachments, choice: chatId == nil ? newChat : NewChatChoice())
+    }
 
     private var title: String {
         if isSecret { return "시크릿 대화" }
@@ -181,7 +181,7 @@ struct ChatView: View {
 
     /// 음성 통화 버튼을 둘 수 있는 프로필인지(모르면 숨김). 새 대화는 고른 프로필을 지금 고를 수 있을 때.
     private var callProfileAvailable: Bool {
-        guard let chatId else { return ProfileChat.canCall(newChatSelection: newChatProfile, profiles: store.profiles) }
+        guard let chatId else { return ProfileChat.canCall(newChatSelection: newChat.profile, profiles: store.profiles) }
         let conversation = store.conversation(chatId)
         return ProfileChat.canCall(conversationKnown: conversation != nil, profile: conversation?.profile,
                                    profiles: store.profiles, loaded: store.profilesLoaded)
@@ -348,15 +348,21 @@ struct ChatView: View {
         .onAppear {
             visible = true
             // 폭이 바뀌어(한 칸 ⇄ 두 칸) 새로 만든 화면이면 앞 화면이 남긴 초안을 이어 쓴다.
-            if draft.isEmpty, attachments.isEmpty, let saved = navigation.composerDraft(for: draftKey) {
+            // 이 화면에 이미 있으면 그것을 다시 남긴다: 위에 열었던 다른 새 대화 화면이 같은 자리를 비웠거나 바꿨을 수 있다.
+            if !composerDraft.isEmpty {
+                navigation.saveComposerDraft(composerDraft, for: draftKey)
+            } else if let saved = navigation.composerDraft(for: draftKey) {
                 draft = saved.text
                 attachments = saved.attachments
+                if chatId == nil { newChat = saved.choice }
             }
         }
         // 시크릿 초안도 메모리(AppNavigation)에만 두고, 떠나면 AppNavigation이 함께 버린다(디스크에 쓰지 않는다).
         .onChange(of: composerDraft) { _, value in navigation.saveComposerDraft(value, for: draftKey) }
         // 새 대화 화면이 대화가 됐거나(첫 메시지·통화) 되돌리기로 대화가 바뀌면 경로도 그 대화를 가리키게 한다(두 칸 선택 표시·＋).
         .onChange(of: chatId) { old, new in
+            // 고른 프로필·모델은 이 대화에 고정됐다: 다음 새 대화가 물려받지 않게 새 대화 자리의 초안을 비운다.
+            if old == nil { navigation.saveComposerDraft(ComposerDraft(text: ""), for: .newChat(fromHome: backGoesHome)) }
             if let new, old != new { navigation.screenChatChanged(from: old, to: new, backGoesHome: backGoesHome) }
         }
         .onDisappear {
@@ -388,13 +394,6 @@ struct ChatView: View {
         .onAppear { followLastTurn(lastTurn) }
         .onDisappear { stopFollowing() }
         .onChange(of: chatId) { _, _ in stopFollowing(); followLastTurn(lastTurn) }
-        .onChange(of: store.profiles) { _, profiles in
-            // 고른 프로필이 꺼지거나 지워지면(보내기 거절 뒤 목록을 다시 받을 때 등) 칩을 `자동`으로 되돌린다.
-            newChatProfile = ProfileChat.keptSelection(newChatProfile, profiles: profiles)
-        }
-        .onChange(of: newChatProfile) { old, new in
-            newChatSettings = NewChatModel.settings(afterProfileChange: old, to: new, current: newChatSettings)
-        }
         .onChange(of: dictation.transcript) { _, text in
             // 녹음이 자동으로 끝난 뒤 도착한 마지막 결과도 반영한다. 전송·화면 이탈 후에는 base가 nil이라 무시된다.
             guard let base = draftBeforeDictation else { return }
@@ -499,8 +498,7 @@ struct ChatView: View {
                 } else {
                     NewChatRecentsView(recents: recents) { id in
                         // 글·첨부(준비 중 포함)·고른 프로필·모델이 있으면 새 대화 화면을 아래에 남긴다.
-                        navigation.continueConversation(id, keepingDraft: hasContent || preparingAttachments > 0 || newChatProfile != nil
-                                                                    || newChatSettings != nil)
+                        navigation.continueConversation(id, keepingDraft: hasContent || preparingAttachments > 0 || newChat != NewChatChoice())
                     }
                     .chatReadableWidth(readableWidth)
                 }
@@ -927,15 +925,18 @@ struct ChatView: View {
     /// 입력창 바로 위 한 줄: 프로필 칩 · 모델 칩. 줄을 바꾸지 않는다: 모자라면 모델 이름부터 줄이고(최소 너비까지),
     /// 그래도 모자랄 때만 프로필 이름을 줄인다(layoutPriority).
     private var newChatChips: some View {
-        HStack(spacing: 8) {
-            ProfileChipButton(selection: $newChatProfile, hasAttachments: !attachments.isEmpty || preparingAttachments > 0) { room in
+        // 사용자가 고른 값은 프로필이 거절돼 남은 메시지에도 쓴다(`다시 보내기`가 다시 고른 프로필로 가게).
+        let profile = Binding { newChat.profile } set: { newChat.choose(profile: $0); store.rechooseProfile(newChat) }
+        let model = Binding { newChat.settings } set: { newChat.settings = $0; store.rechooseModel(newChat) }
+        return HStack(spacing: 8) {
+            ProfileChipButton(selection: profile, hasAttachments: !attachments.isEmpty || preparingAttachments > 0) { room in
                 // 적던 글은 새 방의 입력창으로 옮긴다.
                 if !draft.isEmpty { rooms.drafts[room.roomId] = RoomDraft(text: draft, fixed: .init()) }
                 settings.chatProfileFilter = ConversationProfileFilter.Selection.all.raw  // 돌아왔을 때 새 방이 보이게
                 navigation.openRoom(room.roomId)
             }
             .layoutPriority(1)
-            NewChatModelChipButton(profile: newChatProfile, selection: $newChatSettings)
+            NewChatModelChipButton(profile: newChat.profile, selection: model)
         }
         .padding(.bottom, typeSize.isAccessibilitySize ? 6 : 0)  // 큰 글씨는 칩이 눌림 영역을 거의 채워 입력창에 붙는다
     }
@@ -963,7 +964,7 @@ struct ChatView: View {
 
     /// 아직 손대지 않은 새 대화 화면(대화·글·첨부 없음). 홈 알약이 하나 더 쌓지 않고 이 화면을 다시 쓴다.
     private var pristineNewChat: Bool {
-        chatId == nil && items.isEmpty && !hasContent && preparingAttachments == 0
+        chatId == nil && items.isEmpty && !hasContent && preparingAttachments == 0 && newChat == NewChatChoice()
     }
 
     private var hasContent: Bool {
@@ -1068,7 +1069,7 @@ struct ChatView: View {
         draftBeforeDictation = nil
         dictation.cancel()
         composerFocused = false
-        onStartCall(VoiceCallStart(chatId: chatId, profile: chatId == nil ? newChatProfile : nil, origin: callToken))
+        onStartCall(VoiceCallStart(chatId: chatId, profile: chatId == nil ? newChat.profile : nil, origin: callToken))
     }
 
     private func openAttachment(_ attachment: Attachment) {
@@ -1152,8 +1153,10 @@ struct ChatView: View {
             navigation.setSecretNewChat(false, route: newChatRoute)
             if draft.isEmpty { draft = text }
             if attachments.isEmpty { attachments = returned }
-        case let .settingsRejected(text, returned):
-            // 고른 모델·강도 거절(배너는 스토어가 띄운다): 보낸 글·첨부를 돌려주고 칩은 그대로 두어 다시 고르게 한다.
+        case let .settingsRejected(text, returned, profile):
+            // 고른 모델·강도 거절(배너는 스토어가 띄운다): 보낸 글·첨부를 돌려주고 칩은 그 메시지의 프로필로 두어 모델을 다시 고르게 한다
+            // (다른 화면에서 남은 메시지를 다시 보냈으면 칩이 다를 수 있다). 새로 적던 글이 있으면 그 글의 칩이라 그대로 둔다.
+            if !hasContent, newChat.profile != profile { newChat.choose(profile: profile) }
             if draft.isEmpty { draft = text }
             if attachments.isEmpty { attachments = returned }
         }
@@ -1242,12 +1245,12 @@ struct ChatView: View {
         attachments = []
         listCommands.didSend()
         let secret = chatId == nil && isSecret
+        let choice = chatId == nil && !secret ? newChat : NewChatChoice()
         let token = secret ? navigation.secretScreen?.id : nil
         Task {
             let outcome = await store.send(text: text, attachments: sending, in: chatId,
-                                           profile: chatId == nil && !secret ? newChatProfile : nil,
-                                           settings: chatId == nil && !secret
-                                               ? NewChatModel.requestSettings(newChatSettings) : nil,
+                                           profile: choice.profile,
+                                           settings: NewChatModel.requestSettings(choice.settings),
                                            secret: secret)
             noteSecretStarted(outcome, token: token)
             // 늦게 온 거절이 그사이 새로 켠 시크릿 화면을 끄지 않게, 보낸 화면이 아직 그대로일 때만 되돌린다.

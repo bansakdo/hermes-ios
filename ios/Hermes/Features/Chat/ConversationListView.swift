@@ -877,7 +877,7 @@ final class AppNavigation {
     /// 홈 알약(type)·마이크(dictate)가 새 대화 화면에 남긴 요청. 새 대화 화면이 나타날 때 늘 꺼내 비운다
     /// (그 화면이 쓰든 못 쓰든): 남아 있다가 나중 화면이 혼자 받아쓰기를 시작하는 일이 없다.
     private(set) var newChatRequest: NewChatRequest?
-    /// 채팅 탭 맨 위가 아직 손대지 않은 새 대화 화면인지(대화 없음·글·첨부 없음). 그 화면이 나타날 때와 바뀔 때 알린다.
+    /// 채팅 탭 맨 위가 아직 손대지 않은 새 대화 화면인지(대화 없음, 글·첨부·고른 프로필·모델 없음). 그 화면이 나타날 때와 바뀔 때 알린다.
     /// 맨 위가 새 대화 화면(`.new`·`.fromHome(.new)`)일 때만 뜻이 있다.
     var newChatPristine = false
 

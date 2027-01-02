@@ -333,6 +333,13 @@ enum RoomPresentation {
         return selected.count < maxMembers ? selected + [name] : selected
     }
 
+    /// 목록에서 빠진(꺼짐·지워짐) 프로필을 뺀 선택: 줄이 없어 사용자가 뺄 수 없는 이름이 방에 끼지 않게. 목록을 아직 못 받았으면 그대로.
+    static func stillListed(_ selected: [String], profiles: [ProfileSummary]) -> [String] {
+        guard !profiles.isEmpty else { return selected }
+        let listed = Set(ProfileChat.selectable(profiles).map(ProfileChat.requestName))
+        return selected.filter(listed.contains)
+    }
+
     /// 여럿을 고를 수 있는지: 만들 권한이 있고 앉을 수 있는 프로필이 둘 이상.
     static func canPickSeveral(canCreate: Bool, seatable: [String]) -> Bool { canCreate && seatable.count >= minMembers }
 

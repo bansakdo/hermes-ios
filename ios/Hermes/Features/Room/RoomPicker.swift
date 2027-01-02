@@ -40,7 +40,7 @@ struct RoomPickerSheet: View {
                     .padding(.bottom, 4)
                     VStack(spacing: 0) {
                         ProfileChoiceRow(title: ProfileChat.autoTitle, subtitle: ProfileChat.autoSubtitle,
-                                         selected: picked.isEmpty, identifier: "profileSheet.auto") {
+                                         selected: selection == nil && picked.isEmpty, identifier: "profileSheet.auto") {
                             AutoProfileIcon(size: 36)
                         } action: {
                             selection = nil
@@ -87,6 +87,9 @@ struct RoomPickerSheet: View {
         .alert(RoomPresentation.attachmentsStay, isPresented: $confirmingAttachments) {
             Button("첨부 없이 만들기") { create() }
             Button("취소", role: .cancel) {}
+        }
+        .onChange(of: chats.profiles, initial: true) { _, profiles in
+            if !creating { picked = RoomPresentation.stillListed(picked, profiles: profiles) }
         }
         .task { await chats.loadProfiles() }
     }
