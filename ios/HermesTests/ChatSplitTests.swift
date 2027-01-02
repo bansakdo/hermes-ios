@@ -259,6 +259,30 @@ final class ChatSplitTests: XCTestCase {
         XCTAssertNil(nav.composerDraft(for: .newChat(fromHome: false)), "다음 ＋가 옛 글을 물려받지 않는다")
     }
 
+    /// 글 없이 프로필만 골랐어도 폭이 바뀐 뒤 그대로다(말없이 `자동`이 되지 않는다).
+    func testChosenProfileAndModelSurviveAFlipWithoutAnyText() {
+        let nav = AppNavigation(tab: .chat)
+        nav.chatPath = [.new]
+        let key = ComposerDraftKey.newChat(fromHome: false)
+        let choice = NewChatChoice(profile: "alpha", settings: ChatSettings(model: nil, reasoning: "high"))
+        nav.saveComposerDraft(ComposerDraft(text: "", choice: choice), for: key)
+        nav.isSplit = true
+        XCTAssertEqual(nav.composerDraft(for: key)?.choice, choice)
+        nav.isSplit = false
+        XCTAssertEqual(nav.composerDraft(for: key)?.choice, choice)
+        nav.chatPath = []
+        XCTAssertNil(nav.composerDraft(for: key), "다음 새 대화는 `자동`부터")
+    }
+
+    func testChoosingAnotherProfileDropsTheModel() {
+        let high = ChatSettings(model: nil, reasoning: "high")
+        var choice = NewChatChoice(profile: "alpha", settings: high)
+        choice.choose(profile: "alpha")
+        XCTAssertEqual(choice, NewChatChoice(profile: "alpha", settings: high))
+        choice.choose(profile: "beta")
+        XCTAssertEqual(choice, NewChatChoice(profile: "beta"))
+    }
+
     func testEmptyDraftIsForgotten() {
         let nav = AppNavigation(tab: .chat)
         nav.chatPath = [.chat("a")]

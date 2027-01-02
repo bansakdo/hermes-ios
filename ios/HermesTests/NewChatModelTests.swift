@@ -84,7 +84,7 @@ final class NewChatModelStoreTests: XCTestCase {
     func testRejectedSettingsLeaveTheMessageUnsentAndAskToPickAgain() async {
         api.sendError = .badRequest("unknown model")
         let outcome = await store.send(text: "hi", in: nil, profile: "default", settings: luna)
-        XCTAssertEqual(outcome, .settingsRejected(text: "hi", attachments: []), "글을 입력창에 돌려준다")
+        XCTAssertEqual(outcome, .settingsRejected(text: "hi", attachments: [], profile: "default"), "글을 입력창에 돌려준다")
         XCTAssertNil(store.messages[ChatStore.draftChatId], "보내지 않은 메시지를 남기지 않는다")
         XCTAssertEqual(store.lastMutationError, "모델 설정 실패 · 다시 선택 필요")
         XCTAssertEqual(api.sendSettings, [luna], "프로필 기본으로 몰래 다시 보내지 않는다")
@@ -94,7 +94,7 @@ final class NewChatModelStoreTests: XCTestCase {
     func testUncheckedSettingsAlsoAskToPickAgain() async {
         api.sendError = .badRequest("model settings unavailable")
         let outcome = await store.send(text: "hi", in: nil, profile: "default", settings: luna)
-        XCTAssertEqual(outcome, .settingsRejected(text: "hi", attachments: []))
+        XCTAssertEqual(outcome, .settingsRejected(text: "hi", attachments: [], profile: "default"))
         XCTAssertEqual(store.lastMutationError, "모델 설정 실패 · 다시 선택 필요")
     }
 

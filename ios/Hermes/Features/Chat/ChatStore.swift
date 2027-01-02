@@ -34,7 +34,7 @@ enum SendOutcome: Equatable {
     case secretUnavailable(text: String, attachments: [DraftAttachment])
     /// 새 대화의 첫 메시지에 고른 모델·추론 강도를 서버가 거절했다(400). 낙관적 메시지는 지웠고(보내지 않음),
     /// 보낸 글·첨부를 입력창에 되돌린다. 사용자가 모델을 다시 고르고 보낸다(프로필 기본으로 몰래 바꾸지 않는다).
-    case settingsRejected(text: String, attachments: [DraftAttachment])
+    case settingsRejected(text: String, attachments: [DraftAttachment], profile: String?)
 }
 
 /// 시크릿 대화를 지운 결과(화면 아래 알림).
@@ -152,6 +152,8 @@ final class ChatStore {
     @ObservationIgnored let avatars: ProfileAvatarLoader
     /// 새 대화의 낙관적 메시지(client_msg_id)에 고른 프로필. 다시 보내기·질문 답에도 같은 프로필을 보낸다.
     @ObservationIgnored private var draftProfiles: [String: String] = [:]
+    /// 서버가 고른 프로필을 거절해 새 대화 자리에 남은 메시지 id. 칩에서 다시 고르면 그 프로필로 간다.
+    @ObservationIgnored private var profileRejected: Set<String> = []
     /// 새 대화의 낙관적 메시지(client_msg_id)에 고른 모델·추론 강도. 다시 보내기에도 같은 값을 보낸다.
     @ObservationIgnored private var draftSettings: [String: ChatSettings] = [:]
     /// 아직 서버에 가지 못한 내 메시지(id == clientMsgId)의 첨부와 업로드 상태. 실패해도 남아 다시 보내기가 실패한 것만 올린다.
@@ -1042,6 +1044,22 @@ final class ChatStore {
         return await deliver(local, to: target, route: target == nil)
     }
 
+    /// 새 대화 칩에서 사용자가 프로필을 골랐다: 서버가 프로필을 거절해 남은 메시지를 그 프로필로 다시 보낸다.
+    /// 다른 까닭으로 못 보낸 메시지는 처음 고른 프로필을 지킨다.
+    func rechooseProfile(_ choice: NewChatChoice) {
+        for id in profileRejected {
+            draftProfiles[id] = choice.profile
+            draftSettings[id] = NewChatModel.requestSettings(choice.settings)
+        }
+    }
+
+    /// 칩에서 모델만 바꿨다: 거절된 메시지 가운데 칩과 같은 프로필로 갈 것에만 쓴다(프로필은 건드리지 않는다).
+    func rechooseModel(_ choice: NewChatChoice) {
+        for id in profileRejected where draftProfiles[id] == choice.profile {
+            draftSettings[id] = NewChatModel.requestSettings(choice.settings)
+        }
+    }
+
     /// ask에 대한 답: chatId가 있으면 그 대화로, nil이면 새 대화로(라우팅 없이) 같은 client_msg_id를 다시 보낸다.
     @discardableResult
     func confirmRoute(_ localId: String, continueIn chatId: String?) async -> SendOutcome {
@@ -1120,6 +1138,7 @@ final class ChatStore {
     }
 
     private func deliver(_ local: ChatMessage, to target: String?, route: Bool) async -> SendOutcome {
+        profileRejected.remove(local.id)  // 이번 결과로 다시 정한다: 가는 중이거나 다른 까닭으로 실패하면 칩을 따라가지 않는다
         // 보낸 내 메시지는 언제나 최신 끝에 보여야 한다: 최신에 붙지 않은 창이면 먼저 최신으로 바꾼다(로컬은 남는다).
         // 최신을 받지 못하면 보내지 않고 실패로 둔다(옛 구간 끝에 붙지 않게). 다시 보내기가 같은 길을 다시 탄다.
         if let target, hasNewer(target), await !jumpToLatest(target) || hasNewer(target) {
@@ -1187,20 +1206,21 @@ final class ChatStore {
         } catch APIError.badRequest(let reason) where target == nil && draftSettings[local.id] != nil
                     && Self.settingsRejections.contains(reason) {
             // 고른 모델·강도를 서버가 거절했다(그 사이 목록에서 빠짐 등): 보내지 않은 채 글·첨부를 돌려주고 다시 고르게 한다.
+            let profile = draftProfiles[local.id]
             let attachments = takeBack(local)
             lastMutationError = Self.settingsRejectedOnSendMessage
-            return .settingsRejected(text: local.content, attachments: attachments)
+            return .settingsRejected(text: local.content, attachments: attachments, profile: profile)
         } catch {
             if case let (key, index)? = locate(local.id), messages[key]?[index].isLocal == true {
                 messages[key]?[index].status = .failed
             }
             noteFailure(error)
-            // 고른 프로필을 이제 쓸 수 없다(꺼짐·지워짐): 그 프로필을 버려 다시 보내기는 `자동`으로 간다.
-            // 아니면 같은 프로필로 계속 실패하고, 실패한 초안은 새 대화 화면에 남는다. 칩을 맞추려고 목록도 다시 받는다.
+            // 고른 프로필을 쓸 수 없다(꺼짐·지워짐·서버가 아직 모름): 말없이 `자동`으로 바꾸지 않고 알린다. 다시 보내기는 같은
+            // 프로필로 가고, 칩에서 다시 고르면(rechoose) 그 프로필로 간다. 고를 수 있는 목록을 새로 받는다.
             if target == nil, draftProfiles[local.id] != nil,
                case .badRequest("profile not available") = error as? APIError {
-                draftProfiles[local.id] = nil
-                draftSettings[local.id] = nil  // 그 프로필의 모델이었다
+                profileRejected.insert(local.id)
+                lastMutationError = ProfileChat.chosenRejected
                 await loadProfiles()
             }
             return .failed
@@ -1543,6 +1563,7 @@ final class ChatStore {
     private func remove(_ messageId: String, from key: String) {
         drafts[messageId] = nil
         draftProfiles[messageId] = nil
+        profileRejected.remove(messageId)
         draftSettings[messageId] = nil
         messages[key]?.removeAll { $0.id == messageId }
         if key == Self.draftChatId, messages[key]?.isEmpty == true { messages[key] = nil }

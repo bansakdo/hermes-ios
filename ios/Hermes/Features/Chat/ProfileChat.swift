@@ -19,6 +19,8 @@ enum ProfileChat {
     static let askTitle = "어느 프로필로 보낼지 선택"
     static let askDescription = "주제가 둘 이상에 걸쳐 있음"
     static let unavailableOff = "프로필 사용 불가 · 꺼짐"
+    /// 고른 프로필로 새 대화를 시작하지 못했을 때.
+    static let chosenRejected = "프로필 사용 불가, 다시 선택 필요"
     static let unavailableMissing = "프로필 사용 불가 · 없음"
 
     /// 새 대화에서 고를 수 있는 프로필: 기본, 그다음 앱 대화가 허용되고 지금 서빙 중인(꺼지지 않은) 프로필(목록 순서).
@@ -27,12 +29,6 @@ enum ProfileChat {
             !$0.isDefault && $0.appChat?.enabled == true && $0.served && !$0.parked && !$0.standalone
         }
         return profiles.filter(\.isDefault) + named
-    }
-
-    /// 새 대화 칩의 선택을 지금 목록에 맞춘다: 더는 고를 수 없는 프로필이면 nil(`자동`). 목록이 비었으면(아직 못 받음) 그대로.
-    static func keptSelection(_ selection: String?, profiles: [ProfileSummary]) -> String? {
-        guard let selection, !profiles.isEmpty else { return selection }
-        return selectable(profiles).contains { requestName($0) == selection } ? selection : nil
     }
 
     /// 요청에 보낼 이름: 기본은 "default".
